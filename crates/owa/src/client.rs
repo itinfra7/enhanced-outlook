@@ -509,6 +509,43 @@ impl Client {
         })
     }
 
+    /// 지정한 폴더에 텍스트 초안을 만들어 저장한다(임시 파일함 파트·메모장용, 보내지 않음).
+    pub async fn create_draft_in_folder(
+        &self,
+        folder: &FolderRef,
+        subject: &str,
+        body: &str,
+    ) -> Result<ItemId> {
+        let v = self
+            .call(
+                "CreateItem",
+                requests::create_draft_in_folder(folder, subject, body),
+            )
+            .await?;
+        one_item_id("CreateItem", responses::parse_transfer("CreateItem", &v)?)?.ok_or_else(|| {
+            Error::Decode {
+                action: "CreateItem".into(),
+                detail: "새 항목 ID 없음".into(),
+            }
+        })
+    }
+
+    /// 메모장 항목의 제목·텍스트 본문을 갱신한다(`SaveOnly`).
+    pub async fn update_note_item(
+        &self,
+        item: &ItemId,
+        subject: &str,
+        body: &str,
+    ) -> Result<Option<ItemId>> {
+        let v = self
+            .call(
+                "UpdateItem",
+                requests::update_note_item(item, subject, body),
+            )
+            .await?;
+        one_item_id("UpdateItem", responses::parse_transfer("UpdateItem", &v)?)
+    }
+
     /// 초안에 파일을 첨부한다. 첨부 ID(초안의 새 ChangeKey 포함)와 서버가 돌려준 ContentId.
     pub async fn create_attachment(
         &self,
@@ -649,6 +686,64 @@ impl Client {
             .call_raw("GetOwaUserConfiguration", None, PostMode::Body)
             .await?;
         responses::parse_user_config(&v)
+    }
+
+    /// 발신자 프로필 사진(`GET /owa/service.svc/s/GetPersonaPhoto`). 사진이 없으면 `Ok(None)`.
+    pub async fn get_persona_photo(
+        &self,
+        email: &str,
+        size: &str,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let email = email.trim();
+        if email.is_empty() || !email.contains('@') {
+            return Ok(None);
+        }
+        let size = match size {
+            "HR64x64" | "HR96x96" | "HR120x120" | "HR240x240" | "HR360x360" | "HR480x480"
+            | "HR648x648" => size,
+            _ => "HR64x64",
+        };
+        let encoded =
+            percent_encoding::utf8_percent_encode(email, percent_encoding::NON_ALPHANUMERIC);
+        let path = format!("owa/service.svc/s/GetPersonaPhoto?email={encoded}&UA=0&size={size}");
+        let mut relogged = false;
+        loop {
+            let session = self.current_session()?;
+            let resp = session.http.send(Request::get(&path)).await?;
+            let status = resp.status;
+            if status == StatusCode::OK {
+                let ct = resp
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if ct.starts_with("image/") && !resp.body.is_empty() {
+                    return Ok(Some((ct, resp.body.to_vec())));
+                }
+                return Ok(None);
+            }
+            if matches!(status.as_u16(), 401 | 440)
+                || (status.is_redirection()
+                    && resp
+                        .headers
+                        .get(http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|l| l.to_ascii_lowercase().contains("logon")))
+            {
+                if relogged {
+                    return Ok(None);
+                }
+                relogged = true;
+                self.relogin(session.generation).await?;
+                continue;
+            }
+            return Ok(None);
+        }
     }
 
     fn event(&self, kind: SessionEventKind) {

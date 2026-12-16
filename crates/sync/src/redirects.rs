@@ -53,9 +53,23 @@ fn sender_key(addr: &str) -> String {
     addr.trim().split('@').next().unwrap_or("").to_lowercase()
 }
 
+fn is_image_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn norm_att_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// 원문의 본문 비교값(글자·숫자만 소문자로 + 그림이 아닌 첨부 이름). HCL Domino 사본은 원문을 HTML에서 다시 만든
 /// 것이라 줄바꿈·구분선·공백이 다르고, 이름 없는 본문 그림은 `ATT00001.gif`처럼 이름이 붙는다: 양쪽 모두 HTML 본문을
-/// 글로 바꿔 문장 부호·공백을 빼고 견주고, 첨부는 그림을 빼고 이름만 견준다.
+/// 글로 바꿔 문장 부호·공백을 빼고 견주고, 첨부는 그림(MIME·확장자)을 빼고 이름만 견준다.
 fn body_key(store: &Store, hash: Option<&str>) -> Option<(Vec<char>, Vec<String>)> {
     let raw = store.eml().get(hash?).ok()?;
     let o = eo_mime::compose::original(&raw)?;
@@ -67,8 +81,8 @@ fn body_key(store: &Store, hash: Option<&str>) -> Option<(Vec<char>, Vec<String>
     let mut names: Vec<String> = o
         .attachments
         .iter()
-        .filter(|a| !a.mime.to_ascii_lowercase().starts_with("image/"))
-        .map(|a| a.name.clone())
+        .filter(|a| !a.mime.to_ascii_lowercase().starts_with("image/") && !is_image_name(&a.name))
+        .map(|a| norm_att_name(&a.name))
         .collect();
     names.sort();
     Some((text, names))

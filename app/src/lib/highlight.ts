@@ -1,15 +1,19 @@
 // 검색어 하이라이트(사용자 요청 2026-10-21): 검색 결과 목록의 보낸 사람·제목과 읽기 창 본문.
 
-const FIELDS = '제목|보낸이|받는이|참조|숨은참조|첨부|기간';
+const TEXT_FIELDS =
+  '보낸 사람|받는 사람|숨은 참조|비밀 참조|첨부 파일|보낸사람|받는사람|숨은참조|비밀참조|첨부파일|보낸이|받는이|발신자|수신자|제목|본문|발신|수신|참조|첨부|subject|body|from|to|cc|bcc|attach|attachment';
+const SKIP_FIELDS =
+  '첨부 있음|읽지 않음|안 읽음|첨부있음|읽지않음|안읽음|플래그|중요도|기간|날짜|읽음|별표|고정|period|date|unread|read|flag|flagged|pin|pinned|importance|is|has';
 
-/** 검색 문장에서 칠할 낱말들(긴 것부터). `기간:`·제외어(-)·AND/OR는 뺀다. */
+/** 검색 문장에서 칠할 낱말들(긴 것부터). 기간·상태 필터·제외어(-)·AND/OR는 뺀다. */
 export function searchTerms(q: string): string[] {
   const out: string[] = [];
-  const re = new RegExp(`(?:(${FIELDS}):)?(?:"([^"]+)"|(\\S+))`, 'g');
+  const re = new RegExp(`(?:(${SKIP_FIELDS}|${TEXT_FIELDS}):\\s*)?(?:"([^"]+)"|(\\S+))`, 'gi');
+  const skipRe = new RegExp(`^(?:${SKIP_FIELDS})$`, 'i');
   for (const m of q.matchAll(re)) {
     const field = m[1];
     const t = (m[2] ?? m[3] ?? '').trim();
-    if (!t || field === '기간' || t.startsWith('-') || /^(and|or|not)$/i.test(t)) continue;
+    if (!t || (field && skipRe.test(field)) || t.startsWith('-') || /^(and|or|not)$/i.test(t)) continue;
     out.push(t);
   }
   return [...new Set(out)].sort((a, b) => b.length - a.length);

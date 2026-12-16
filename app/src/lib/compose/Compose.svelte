@@ -69,6 +69,7 @@
   /** 서버 임시 보관함에 올릴 바뀐 내용이 있다(로컬에 저장한 뒤에도). */
   let unsent = false;
   let lastUpload = Date.now();
+  let uploadDebounce: ReturnType<typeof setTimeout> | undefined;
   let savedAt = $state<number | null>(null);
   let serverSaved = $state(false);
   let error = $state('');
@@ -325,6 +326,10 @@
     dirty = true;
     unsent = true;
     serverSaved = false;
+    clearTimeout(uploadDebounce);
+    uploadDebounce = setTimeout(() => {
+      if (!closing && (dirty || unsent)) void save(true);
+    }, 2500);
   }
 
   /** 로컬에 저장한다. `upload`면 서버 임시 보관함에도 올린다(바뀐 것이 있을 때). */
@@ -349,6 +354,7 @@
 
   /** 닫기 전: 남은 내용을 저장하고 임시 보관함에 올린다(기다리지 않아도 되게 한 번에). */
   function flush() {
+    clearTimeout(uploadDebounce);
     if (!draft || closing) return;
     closing = true;
     if (dirty || unsent) void api.composeSave(draftId, content(), true).catch(() => {});
@@ -508,8 +514,8 @@
         loadError = errorText(e);
       }
     })();
-    // 로컬 저장 5초마다, 임시 보관함은 1분마다(바뀐 것이 있을 때).
-    timer = setInterval(() => void save(Date.now() - lastUpload >= 60_000), 5000);
+    // 로컬 저장 5초마다, 임시 보관함은 입력 멈춘 뒤 2.5초(계속 입력 중이면 10초마다).
+    timer = setInterval(() => void save(Date.now() - lastUpload >= 10_000), 5000);
     unlisten.push(
       listen('drafts-changed', async () => {
         if (unsent || closing) return;
@@ -549,6 +555,7 @@
     );
     return () => {
       clearInterval(timer);
+      clearTimeout(uploadDebounce);
       for (const u of unlisten) void u.then((f) => f());
     };
   });

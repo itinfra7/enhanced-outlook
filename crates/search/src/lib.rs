@@ -8,7 +8,7 @@ pub mod synth;
 mod tokenizer;
 
 pub use index::{MailDoc, SearchIndex, SearchOptions, SearchResult, Sort};
-pub use query::{Clause, FieldName, ParsedQuery, parse_query};
+pub use query::{Clause, FieldName, ParsedQuery, StatusFilter, parse_query};
 pub use tokenizer::{
     INDEX_FORMAT, KoBigramTokenizer, QueryToken, TOKENIZER_NAME, tokenize, tokenize_query,
 };

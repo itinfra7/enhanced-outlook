@@ -358,6 +358,52 @@ pub fn create_item_from_mime(mime: &[u8], folder: &FolderRef) -> Value {
     })
 }
 
+/// 지정한 폴더에 텍스트 메일(초안)을 저장한다(임시 파일함 파트·메모장 업로드용, 보내지 않음).
+pub fn create_draft_in_folder(folder: &FolderRef, subject: &str, body: &str) -> Value {
+    json!({
+        "__type": "CreateItemRequest:#Exchange",
+        "Items": [{
+            "__type": "Message:#Exchange",
+            "Subject": subject,
+            "Body": { "__type": "BodyContentType:#Exchange", "BodyType": "Text", "Value": body },
+            "IsRead": true
+        }],
+        "SavedItemFolderId": { "__type": "TargetFolderId:#Exchange", "BaseFolderId": folder_id(folder) },
+        "MessageDisposition": "SaveOnly",
+        "ClientSupportsIrm": true
+    })
+}
+
+/// 메모장 항목의 제목·텍스트 본문을 덮어쓴다(`SaveOnly`).
+pub fn update_note_item(item: &ItemId, subject: &str, body: &str) -> Value {
+    let message = |field: &str, value: Value| {
+        let mut msg = json!({ "__type": "Message:#Exchange" });
+        msg[field] = value;
+        set_item_field(field, msg)
+    };
+    let body_val = json!({
+        "__type": "BodyContentType:#Exchange",
+        "BodyType": "Text",
+        "Value": body
+    });
+    json!({
+        "__type": "UpdateItemRequest:#Exchange",
+        "ItemChanges": [{
+            "__type": "ItemChange:#Exchange",
+            "ItemId": json!({ "__type": "ItemId:#Exchange", "Id": item.id }),
+            "Updates": [
+                message("Subject", json!(subject)),
+                message("Body", body_val)
+            ]
+        }],
+        "ConflictResolution": "AlwaysOverwrite",
+        "MessageDisposition": "SaveOnly",
+        "SendCalendarInvitationsOrCancellations": "SendToNone",
+        "SuppressReadReceipts": true,
+        "ClientSupportsIrm": true
+    })
+}
+
 /// `CreateAttachmentFromLocalFile` 액션의 요청 형식 이름(액션 이름과 다르다, 계획서 5.7 ②).
 pub const CREATE_ATTACHMENT_REQUEST_TYPE: &str = "CreateAttachmentJsonRequest:#Exchange";
 

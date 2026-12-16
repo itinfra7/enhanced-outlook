@@ -1170,16 +1170,19 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enhanced-outlook"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "eo-mime",
  "eo-owa",
  "eo-search",
  "eo-store",
  "eo-sync",
+ "mail-parser",
  "percent-encoding",
  "serde",
  "serde_json",
+ "sevenz-rust2",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -1216,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "eo-mime"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -1228,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "eo-owa"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1255,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "eo-search"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "tantivy",
  "tempfile",
@@ -1265,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "eo-store"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1278,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "eo-sync"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -2629,6 +2632,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ef0d4ed8669f8f8826eb00dc878084aa8f253506c4fd5e8f58f5bce72ddb97e"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+
+[[package]]
 name = "mail-parser"
 version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3150,7 +3159,7 @@ dependencies = [
 
 [[package]]
 name = "owa-cli"
-version = "1.2.3"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4158,6 +4167,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "170fb83ab34de17dc69aa7c67482b22218ddb85da56546f9bd6b929e32a05930"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "sevenz-rust2"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab5b2612d7dfdab380507d98c3264f332cd4a4a125de4d853f258c455acdbd0"
+dependencies = [
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@
   import { listDate } from './format';
   import { splitHits } from './highlight';
   import { ROW_H, type ListModel } from './list.svelte';
+  import Avatar from './Avatar.svelte';
 
   interface Props {
     model: ListModel;
@@ -180,33 +181,38 @@
         aria-selected={picked}
       >
         {#if r}
-          <div class="l1">
-            <span class="who"
-              >{@render marked((showTo ? r.to : r.from) || (showTo ? '(받는 사람 없음)' : '(보낸 사람 없음)'))}</span
-            >
-            {#if r.pinned}<span class="pin" title="고정">📌</span>{/if}
-            <span class="date">{listDate(r.date, today)}</span>
-          </div>
-          <div class="l2">
-            {#if r.importance === 2}<span class="imp" title="중요도 높음">!</span>{/if}
-            <span class="subj">{@render marked(r.subject || '(제목 없음)')}</span>
-            {#if r.attach}<span class="ic" title="첨부 있음">📎</span>{/if}
-            {#if r.flag === 1}<span class="ic flag" title="플래그">⚑</span>{/if}
-            {#if r.flag === 2}<span class="ic done" title="완료">✓</span>{/if}
-            {#if r.archived}<span class="tag" title="서버에서 삭제됨">보관</span>{/if}
-            {#if r.origin === 'domino-sync'}
-              <!-- 연동으로 받은 메일은 가져온 메일이 아니다: 통합 편지함에서만 출처를 붙인다 -->
-              {#if unified}<span class="tag domino">HCL Domino</span>{/if}
-            {:else if r.origin}<span
-                class="tag imported"
-                title={r.origin === 'html'
-                  ? 'HTML 백업에서 복원'
-                  : r.origin.startsWith('domino')
-                    ? 'HCL Domino 메일'
-                    : '가져온 메일'}
-              >가져옴</span
-              >{/if}
-            {#if !r.hasEml}<span class="tag pending" title="원문을 아직 받지 않음">…</span>{/if}
+          {#if !r.origin?.startsWith('domino') && r.fromAddr}
+            <Avatar email={r.fromAddr} name={r.from} size={30} />
+          {/if}
+          <div class="lines">
+            <div class="l1">
+              <span class="who"
+                >{@render marked((showTo ? r.to : r.from) || (showTo ? '(받는 사람 없음)' : '(보낸 사람 없음)'))}</span
+              >
+              {#if r.pinned}<span class="pin" title="고정">📌</span>{/if}
+              <span class="date">{listDate(r.date, today)}</span>
+            </div>
+            <div class="l2">
+              {#if r.importance === 2}<span class="imp" title="중요도 높음">!</span>{/if}
+              <span class="subj">{@render marked(r.subject || '(제목 없음)')}</span>
+              {#if r.attach}<span class="ic" title="첨부 있음">📎</span>{/if}
+              {#if r.flag === 1}<span class="ic flag" title="플래그">⚑</span>{/if}
+              {#if r.flag === 2}<span class="ic done" title="완료">✓</span>{/if}
+              {#if r.archived}<span class="tag" title="서버에서 삭제됨">보관</span>{/if}
+              {#if r.origin === 'domino-sync'}
+                <!-- 연동으로 받은 메일은 가져온 메일이 아니다: 통합 편지함에서만 출처를 붙인다 -->
+                {#if unified}<span class="tag domino">HCL Domino</span>{/if}
+              {:else if r.origin}<span
+                  class="tag imported"
+                  title={r.origin === 'html'
+                    ? 'HTML 백업에서 복원'
+                    : r.origin.startsWith('domino')
+                      ? 'HCL Domino 메일'
+                      : '가져온 메일'}
+                >가져옴</span
+                >{/if}
+              {#if !r.hasEml}<span class="tag pending" title="원문을 아직 받지 않음">…</span>{/if}
+            </div>
           </div>
         {:else}
           <div class="ph"></div>
@@ -245,6 +251,9 @@
     left: 0;
     right: 0;
     top: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
     height: 50px;
     padding: 6px 10px 6px 12px;
     border-bottom: 1px solid var(--border-soft);
@@ -252,6 +261,11 @@
     cursor: default;
     contain: strict;
     will-change: transform;
+  }
+
+  .lines {
+    flex: 1;
+    min-width: 0;
   }
 
   .row mark {

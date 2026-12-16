@@ -201,6 +201,11 @@ fn show_window(app: &AppHandle, id: i64, title: &str) -> CmdResult<()> {
 
 /// 앱 화면을 별도 창으로 연다(작성 창 `compose-*`, 메일 보기 창 `message-*`). 이미 열려 있으면 앞으로.
 /// 주 창과 같은 WebView2 프로필·외부 링크 처리·글자 크기.
+///
+/// 오래 켜둔 앱에서 WebView2 런타임 업데이트·저메모리 상태 등으로 같은 프로필(`webview`)의 COM 환경이 끊겨
+/// `HRESULT(0x80010108)`(`RPC_E_DISCONNECTED`) 등이 날 수 있다: 주 창 메모리 목표를 정상으로 되돌린 뒤
+/// 한 번 더 시도하고, 그래도 실패하면 포터블 폴더 안 보조 프로필(`webview-aux`)로 새 브라우저 프로세스를 열어
+/// 창이 닫히지 않고 열리게 한다.
 pub fn open_app_window(app: &AppHandle, label: &str, title: &str) -> CmdResult<()> {
     let label = label.to_owned();
     if let Some(w) = app.get_webview_window(&label) {
@@ -208,33 +213,62 @@ pub fn open_app_window(app: &AppHandle, label: &str, title: &str) -> CmdResult<(
         let _ = w.set_focus();
         return Ok(());
     }
+    if let Some(main) = app.get_webview_window("main") {
+        crate::memory::set_low_memory(&main, false);
+    }
     let root = app.state::<AppState>().root.clone();
     let zoom = crate::state::lock(&app.state::<AppState>().settings).zoom;
-    let links = app.clone();
-    let nav = app.clone();
-    let mut builder =
-        WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PathBuf::from("index.html")))
-            .title(title)
-            .inner_size(900.0, 720.0)
-            .min_inner_size(600.0, 420.0)
-            // 주 창과 같은 WebView2 프로필(같은 브라우저 프로세스를 함께 쓴다).
-            .data_directory(root.join("webview"))
-            .general_autofill_enabled(false)
-            .on_new_window(move |url, _| {
-                crate::open_external(&links, &url);
-                NewWindowResponse::Deny
-            })
-            .on_navigation(move |url| {
-                if crate::is_app_url(url) {
-                    return true;
+    let build_with = |dir: PathBuf| -> Result<tauri::WebviewWindow, String> {
+        let links = app.clone();
+        let nav = app.clone();
+        let mut builder =
+            WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PathBuf::from("index.html")))
+                .title(title)
+                .inner_size(900.0, 720.0)
+                .min_inner_size(600.0, 420.0)
+                .data_directory(dir)
+                .general_autofill_enabled(false)
+                .on_new_window(move |url, _| {
+                    crate::open_external(&links, &url);
+                    NewWindowResponse::Deny
+                })
+                .on_navigation(move |url| {
+                    if crate::is_app_url(url) {
+                        return true;
+                    }
+                    crate::open_external(&nav, url);
+                    false
+                });
+        if let Some(args) = crate::memory::test_browser_args() {
+            builder = builder.additional_browser_args(&args);
+        }
+        builder.build().map_err(err)
+    };
+    let primary = root.join("webview");
+    let window = match build_with(primary.clone()) {
+        Ok(w) => w,
+        Err(first_err) => {
+            crate::applog::warn(format!(
+                "새 창({label}) WebView2 생성 실패, 재시도: {first_err}"
+            ));
+            if let Some(stale) = app.get_webview_window(&label) {
+                let _ = stale.destroy();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            match build_with(primary) {
+                Ok(w) => w,
+                Err(second_err) => {
+                    crate::applog::warn(format!(
+                        "새 창({label}) 기본 프로필 재시도 실패, 보조 프로필로 전환: {second_err}"
+                    ));
+                    if let Some(stale) = app.get_webview_window(&label) {
+                        let _ = stale.destroy();
+                    }
+                    build_with(root.join("webview-aux"))?
                 }
-                crate::open_external(&nav, url);
-                false
-            });
-    if let Some(args) = crate::memory::test_browser_args() {
-        builder = builder.additional_browser_args(&args);
-    }
-    let window = builder.build().map_err(err)?;
+            }
+        }
+    };
     // 글자 크기(설정의 화면 확대).
     if zoom != 100 {
         let _ = window.set_zoom(zoom as f64 / 100.0);
@@ -243,9 +277,9 @@ pub fn open_app_window(app: &AppHandle, label: &str, title: &str) -> CmdResult<(
 }
 
 /// "새로 작성"(`kind` copy, 1.1.0 사용자 요청): 메일 내용 그대로 새 메일을 만든다. 템플릿처럼 쓴다.
-/// 제목·본문(본문 그림 포함)·중요도·첨부를 가져오고 받는 사람은 비운다. 서명은 넣지 않는다(본문에 이미 있다).
-/// 첨부는 작성 중 메일의 파일로 두어 하나씩 뺄 수 있다. 작성 중 메일은 보통 새 메일(`new`)로 저장한다.
-fn compose_copy(st: &AppState, ref_id: Option<i64>) -> CmdResult<i64> {
+/// 제목·본문(본문 그림 포함)·중요도·첨부를 가져오고, `keep_recipients`가 참이면 받는 사람·참조·숨은 참조도 함께
+/// 유지한다. 서명은 넣지 않는다(본문에 이미 있다). 첨부는 작성 중 메일의 파일로 두어 하나씩 뺄 수 있다.
+fn compose_copy(st: &AppState, ref_id: Option<i64>, keep_recipients: bool) -> CmdResult<i64> {
     let ref_id = ref_id.ok_or("원본 메일을 고르세요")?;
     let row = st
         .store
@@ -262,6 +296,21 @@ fn compose_copy(st: &AppState, ref_id: Option<i64>) -> CmdResult<i64> {
         parts.subject.clone()
     };
     let content = DraftContent {
+        to: if keep_recipients {
+            parts.to.iter().map(person).collect()
+        } else {
+            Vec::new()
+        },
+        cc: if keep_recipients {
+            parts.cc.iter().map(person).collect()
+        } else {
+            Vec::new()
+        },
+        bcc: if keep_recipients {
+            parts.bcc.iter().map(person).collect()
+        } else {
+            Vec::new()
+        },
         subject,
         body_html: parts.body_html.clone(),
         include_quote: false,
@@ -286,10 +335,15 @@ fn compose_copy(st: &AppState, ref_id: Option<i64>) -> CmdResult<i64> {
 /// 새 메일·회신·전달·새로 작성(`kind` new·reply·reply_all·forward·copy)을 쓴다: 작성 중 메일을 만들고 임시
 /// 보관함에 행을 둔다. 작성 화면은 본문 영역(또는 메일 창)이 연다.
 #[tauri::command]
-pub async fn compose_new(app: AppHandle, kind: String, ref_id: Option<i64>) -> CmdResult<i64> {
+pub async fn compose_new(
+    app: AppHandle,
+    kind: String,
+    ref_id: Option<i64>,
+    keep_recipients: Option<bool>,
+) -> CmdResult<i64> {
     let (id, t) = blocking(&app, move |st| {
         if kind == "copy" {
-            let id = compose_copy(st, ref_id)?;
+            let id = compose_copy(st, ref_id, keep_recipients.unwrap_or(false))?;
             return Ok((id, refresh_draft(st, id, false)));
         }
         let mut content = prefill(st, &kind, ref_id)?;
@@ -690,10 +744,10 @@ pub async fn compose_upload(app: AppHandle, draft_id: i64) -> CmdResult<()> {
     Ok(())
 }
 
-/// 첨부를 바꿨다: 서버에 올릴 것으로 표시하고 임시 보관함 행을 맞춘다.
+/// 첨부를 바꿨다: 서버에 올릴 것으로 표시하고 임시 보관함 행을 맞춘 뒤 바로 올린다.
 fn files_changed(app: &AppHandle, st: &AppState, draft_id: i64) {
     let _ = st.store.touch_draft(draft_id, now_ms());
-    let t = refresh_draft(st, draft_id, false);
+    let t = refresh_draft(st, draft_id, true);
     after_local(app, &t);
 }
 
@@ -767,7 +821,7 @@ pub async fn compose_exclude_original(
         st.store
             .set_orig_excluded(draft_id, &key, excluded, now_ms())
             .map_err(err)?;
-        let t = refresh_draft(st, draft_id, false);
+        let t = refresh_draft(st, draft_id, true);
         after_local(&handle, &t);
         let d = st
             .store

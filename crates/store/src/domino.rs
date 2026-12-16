@@ -80,6 +80,8 @@ pub struct RedirectDomino {
     pub from_name: String,
     pub date: i64,
     pub eml_hash: Option<String>,
+    /// 다른 PC·서버에서 이미 지워져 로컬 보관으로만 남아 있는 사본인가.
+    pub server_deleted: bool,
 }
 
 /// 리다이렉트 사본과 견줄 Outlook 메일(읽기만).
@@ -243,10 +245,10 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, b.unid, b.noteid, f.box, COALESCE(m.subject, ''), COALESCE(m.from_addr, ''), \
-               COALESCE(m.from_name, ''), m.date_received, m.eml_hash \
+               COALESCE(m.from_name, ''), m.date_received, m.eml_hash, b.server_deleted_at IS NOT NULL \
              FROM domino_items b JOIN messages m ON m.id = b.message_id \
              JOIN domino_folders f ON f.folder_id = m.folder_id \
-             WHERE b.server_deleted_at IS NULL AND f.box IN ('XML_Inbox', 'XML_POP3') \
+             WHERE f.box IN ('XML_Inbox', 'XML_POP3') \
                AND m.origin = ?1",
         )?;
         let domino: Vec<RedirectDomino> = stmt
@@ -261,6 +263,7 @@ impl Store {
                     from_name: r.get(6)?,
                     date: r.get(7)?,
                     eml_hash: r.get(8)?,
+                    server_deleted: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

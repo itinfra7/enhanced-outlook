@@ -126,8 +126,9 @@ pub fn allowed(post: bool, path: &str) -> bool {
     false
 }
 
-/// 연결문서(1.2.0) 요청 허용 목록(앱 서버 기준 상대 경로). 읽기만, 문서가 그리는 데 쓰는 것만:
+/// 연결문서(1.2.0) 및 식단 페이지 요청 허용 목록(앱 서버 기준 상대 경로). 읽기만, 문서가 그리는 데 쓰는 것만:
 /// - `appl/{업무 DB}.nsf/0/{UNID}?opendocument`(업무 문서)
+/// - `board/mealmenubbs.nsf/viWeekTableByCategory/…?OpenDocument`(식단) 및 그 DB의 `$FILE/` 그림·CSS
 /// - 스타일시트 `HTMLPUB/…/*.css`, `common/library.nsf/…/*.css`
 /// - 그림 `img/…`, `HTMLPUB/…`의 gif·png·jpg
 pub fn linked_allowed(path: &str) -> bool {
@@ -149,10 +150,30 @@ pub fn linked_allowed(path: &str) -> bool {
             .map(|(u, _)| u);
         return valid_db(&format!("appl/{db}.nsf")) && unid.is_some_and(is_unid);
     }
+    let lower = path.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("board/mealmenubbs.nsf/") {
+        if rest.contains("..") || rest.contains("//") || rest.contains("agent") {
+            return false;
+        }
+        if let Some((view_part, q)) = rest.split_once('?')
+            && view_part.starts_with("viweektablebycategory/")
+            && q.eq_ignore_ascii_case("opendocument")
+        {
+            return true;
+        }
+        if rest.contains("/$file/")
+            || rest.ends_with(".css")
+            || [".gif", ".png", ".jpg", ".jpeg"]
+                .iter()
+                .any(|e| rest.ends_with(e))
+        {
+            return true;
+        }
+        return false;
+    }
     if !safe(path) {
         return false;
     }
-    let lower = path.to_ascii_lowercase();
     let css = lower.ends_with(".css");
     let img = [".gif", ".png", ".jpg", ".jpeg"]
         .iter()

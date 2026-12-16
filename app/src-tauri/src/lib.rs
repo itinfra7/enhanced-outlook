@@ -11,6 +11,7 @@
 mod actions;
 mod activity;
 mod applog;
+mod avatar;
 mod cleanup;
 mod commands;
 mod compat;
@@ -22,10 +23,12 @@ mod folders;
 mod import;
 mod linked;
 mod memory;
+mod notes;
 mod notify;
 mod redirects;
 mod settings;
 mod state;
+mod tempbox;
 mod templates;
 mod view;
 
@@ -193,6 +196,13 @@ pub fn run() {
                 responder.respond(cid_response(&app, &path));
             });
         })
+        .register_asynchronous_uri_scheme_protocol("app-avatar", |ctx, req, responder| {
+            avatar::handle_protocol(
+                ctx.app_handle().clone(),
+                req.uri().path().to_owned(),
+                responder,
+            );
+        })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
             commands::folders,
@@ -200,6 +210,18 @@ pub fn run() {
             commands::search,
             commands::open_message,
             linked::linked_refresh,
+            linked::domino_meal,
+            avatar::save_sender_photo,
+            tempbox::tempbox_list,
+            tempbox::tempbox_pick,
+            tempbox::tempbox_upload,
+            tempbox::tempbox_download,
+            tempbox::tempbox_delete,
+            notes::notes_list,
+            notes::note_create,
+            notes::note_save,
+            notes::note_delete,
+            notes::notes_sync,
             commands::prefetch,
             commands::allow_remote,
             commands::remove_remote_allow,

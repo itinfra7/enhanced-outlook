@@ -25,6 +25,7 @@ export interface RowView {
   folderId: number;
   subject: string;
   from: string;
+  fromAddr: string;
   to: string;
   date: number;
   size: number;
@@ -95,6 +96,51 @@ export interface LinkedRefresh {
   fetchedAt: number | null;
   /** 못 가져온 까닭 */
   error: string | null;
+}
+
+export interface MealView {
+  html: string;
+  url: string;
+  fetchedAt: number;
+}
+
+export interface TempFileView {
+  id: string;
+  name: string;
+  isDir: boolean;
+  origSize: number;
+  compSize: number;
+  partsHave: number;
+  partsTotal: number;
+  complete: boolean;
+  uploadedAt: number;
+  expiresAt: number;
+}
+
+export interface TempBoxView {
+  files: TempFileView[];
+  usedBytes: number;
+  maxBytes: number;
+  online: boolean;
+}
+
+export interface TempProgress {
+  kind: string;
+  name: string;
+  step: string;
+  done: number;
+  total: number;
+}
+
+export interface NoteView {
+  id: string;
+  title: string;
+  body: string;
+  color: string;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+  dirty: boolean;
 }
 
 export interface Opened {

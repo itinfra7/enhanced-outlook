@@ -20,6 +20,10 @@
   import SettingsDialog from './lib/SettingsDialog.svelte';
   import StatusBar from './lib/StatusBar.svelte';
   import ActivityDialog from './lib/ActivityDialog.svelte';
+  import AvatarModal from './lib/AvatarModal.svelte';
+  import Notes from './lib/Notes.svelte';
+  import TempBox from './lib/TempBox.svelte';
+  import { refreshAvatars } from './lib/avatarState.svelte';
   import ToolsDialog from './lib/ToolsDialog.svelte';
   import { afterPaint, runPerf } from './lib/perf';
   import { runUiTest } from './lib/uitest';
@@ -46,7 +50,11 @@
 
   let folders = $state<FolderView[]>([]);
   let currentFolder = $state<number | null>(null);
-  let mode = $state<'folder' | 'search' | 'archived'>('folder');
+  let mode = $state<'folder' | 'search' | 'archived' | 'meal' | 'notes' | 'tempbox'>('folder');
+  let mealHtml = $state('');
+  let mealLoading = $state(false);
+  let mealError = $state('');
+  let mealFetchedAt = $state<number | null>(null);
   let query = $state('');
   let scopeAll = $state(false);
   let searchInfo = $state('');
@@ -102,6 +110,12 @@
     else serverSetupOpen = true;
   }
   let loginReason = $state('');
+  let wasLoggedIn = false;
+  $effect(() => {
+    const now = status.loggedIn;
+    if (now && !wasLoggedIn) refreshAvatars();
+    wasLoggedIn = now;
+  });
   // HCL Domino 계정 연동(0.5.0): 켜 두었으면 Outlook에 로그인한 뒤 HCL Domino 로그인 창을 띄운다.
   let dominoEnabled = $state(false);
   let bnLoginOpen = $state(false);
@@ -299,6 +313,23 @@
     query = '';
     const ok = await model.reset('archived', (o, l) => api.listArchived(o, l));
     if (ok) clearSelection();
+  }
+
+  async function showMeal(refresh = false) {
+    mode = 'meal';
+    if (mealLoading) return;
+    if (mealHtml && !refresh && !mealError) return;
+    mealLoading = true;
+    mealError = '';
+    try {
+      const m = await api.dominoMeal();
+      mealHtml = m.html;
+      mealFetchedAt = m.fetchedAt;
+    } catch (e) {
+      mealError = errorText(e);
+    } finally {
+      mealLoading = false;
+    }
   }
 
   async function runSearch(q: string): Promise<number> {
@@ -769,7 +800,7 @@
   }
 
   /** 새 메일·회신·전달. 회신·전달은 지금 연 메일(없으면 현재 행)로. */
-  async function compose(kind: 'new' | 'reply' | 'reply_all' | 'forward' | 'copy') {
+  async function compose(kind: 'new' | 'reply' | 'reply_all' | 'forward' | 'copy', keepRecipients = false) {
     // 오프라인 사용(로그인 전)에는 보내기 같은 온라인 기능을 쓰지 않는다.
     if (!status.loggedIn) {
       toast('로그인하면 쓸 수 있습니다');
@@ -781,7 +812,7 @@
       return;
     }
     try {
-      await showCompose(await api.composeNew(kind, ref));
+      await showCompose(await api.composeNew(kind, ref, keepRecipients));
     } catch (e) {
       toast(errorText(e));
     }
@@ -1238,16 +1269,18 @@
     onpointerdown={(e) => startDrag(e, 'folders')}
     ondblclick={() => resetWidth('folders')}
   ></div>
-  <div
-    class="split"
-    class:on={dragging === 'list'}
-    style:left="calc(min({foldersW + listW}px, 100vw - 300px) - 3px)"
-    role="separator"
-    aria-orientation="vertical"
-    aria-label="메일 목록 폭"
-    onpointerdown={(e) => startDrag(e, 'list')}
-    ondblclick={() => resetWidth('list')}
-  ></div>
+  {#if mode === 'folder' || mode === 'search' || mode === 'archived'}
+    <div
+      class="split"
+      class:on={dragging === 'list'}
+      style:left="calc(min({foldersW + listW}px, 100vw - 300px) - 3px)"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="메일 목록 폭"
+      onpointerdown={(e) => startDrag(e, 'list')}
+      ondblclick={() => resetWidth('list')}
+    ></div>
+  {/if}
   {#if cover}<div class="drag-cover"></div>{/if}
   <header class="topbar">
     <span class="brand">Enhanced Outlook</span>
@@ -1280,12 +1313,54 @@
       {folders}
       current={mode === 'folder' ? currentFolder : null}
       archivedView={mode === 'archived'}
+      {dominoEnabled}
+      mealView={mode === 'meal'}
+      notesView={mode === 'notes'}
+      tempboxView={mode === 'tempbox'}
       onselect={(id) => void selectFolder(id)}
       onarchived={() => void showArchived()}
+      onmeal={() => void showMeal(false)}
+      onnotes={() => (mode = 'notes')}
+      ontempbox={() => (mode = 'tempbox')}
       oncontext={onFolderContext}
     />
   </aside>
 
+  {#if mode === 'notes'}
+    <Notes online={status.loggedIn} ontoast={toast} />
+  {:else if mode === 'tempbox'}
+    <TempBox online={status.loggedIn} onlogin={openOutlookLogin} ontoast={toast} />
+  {:else if mode === 'meal'}
+    <section class="pane meal-pane" aria-label="식단">
+      <div class="meal-bar">
+        <span class="meal-title">🍽 식단 (동작)</span>
+        {#if mealFetchedAt}
+          <span class="meal-at">{new Date(mealFetchedAt).toLocaleTimeString('ko-KR')} 갱신</span>
+        {/if}
+        <button class="meal-btn" disabled={mealLoading} onclick={() => void showMeal(true)}>
+          {mealLoading ? '불러오는 중…' : '새로고침'}
+        </button>
+      </div>
+      {#if mealError}
+        <div class="meal-msg warn">
+          <p>{mealError}</p>
+          {#if !status.domino.loggedIn}
+            <button class="btn primary" onclick={() => (bnLoginOpen = true)}>HCL Domino 로그인</button>
+          {/if}
+        </div>
+      {:else if mealLoading && !mealHtml}
+        <div class="meal-msg">식단을 불러오는 중…</div>
+      {:else}
+        <iframe
+          class="meal-frame"
+          title="동작 식단표"
+          sandbox="allow-same-origin"
+          referrerpolicy="no-referrer"
+          srcdoc={mealHtml}
+        ></iframe>
+      {/if}
+    </section>
+  {:else}
   <section class="pane list" aria-label="메일 목록">
     <div class="actions" role="toolbar" aria-label="메일 조작">
       <button title="읽음으로 표시 (Ctrl+Q)" onclick={() => void markRead(true)}>읽음</button>
@@ -1363,12 +1438,13 @@
         onsaveall={() => void saveAll()}
         online={status.loggedIn}
         highlight={terms}
-        oncompose={(kind) => void compose(kind)}
+        oncompose={(kind, keepRecipients) => void compose(kind, keepRecipients)}
         onlinkedchanged={() => void reopenCurrent()}
       />
       {/if}
     </div>
   </main>
+  {/if}
 
   <div class="status">
     <StatusBar
@@ -1506,6 +1582,8 @@
     closeLabel="HCL Domino 오프라인"
   />
 {/if}
+
+<AvatarModal ontoast={toast} />
 
 <style>
   .shell {
@@ -1708,6 +1786,67 @@
 
   .status {
     grid-area: status;
+  }
+
+  .meal-pane {
+    grid-column: 2 / 4;
+    grid-row: 2;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+
+  .meal-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 36px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-pane);
+  }
+
+  .meal-title {
+    font-weight: 600;
+    font-size: 13.5px;
+  }
+
+  .meal-at {
+    font-size: 12px;
+    color: var(--fg-muted);
+  }
+
+  .meal-btn {
+    margin-left: auto;
+    height: 24px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .meal-frame {
+    flex: 1;
+    width: 100%;
+    border: 0;
+    background: #fff;
+  }
+
+  .meal-msg {
+    padding: 24px;
+    color: var(--fg-muted);
+    font-size: 13px;
+  }
+
+  .meal-msg.warn {
+    color: #8a5300;
   }
 
   .toast {

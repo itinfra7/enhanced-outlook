@@ -7,7 +7,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use eo_search::{SearchOptions, Sort};
 use eo_store::{Store, Touched, domino_op, server_state};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -288,17 +287,8 @@ pub async fn list_ids(
 ) -> CmdResult<Vec<i64>> {
     blocking(&app, move |st| match query {
         Some(q) => {
-            let opts = SearchOptions {
-                folder: search_folder.and_then(|f| u64::try_from(f).ok()),
-                limit: 1_000_000,
-                offset: 0,
-                sort: Sort::Newest,
-            };
-            let r = st.search.search(&q, &opts).map_err(err)?;
-            Ok(r.ids
-                .into_iter()
-                .filter_map(|i| i64::try_from(i).ok())
-                .collect())
+            let (ids, _) = crate::commands::search_ids(st, &q, search_folder, 0, 1_000_000)?;
+            Ok(ids)
         }
         None if folder_id == Some(crate::view::UNIFIED_ID) => {
             let ids = crate::commands::sorted_ids_cached(

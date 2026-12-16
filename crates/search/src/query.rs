@@ -1,10 +1,13 @@
 //! 질의 문법(계획서 8.3).
 //!
 //! - 띄어 쓴 단어는 AND, 각 단어는 모든 필드 OR. `"정확한 구문"`.
-//! - 필드 지정: `제목:` `본문:` `보낸이:` `받는이:` `참조:` `숨은참조:` `첨부:`
+//! - 필드 지정: `제목:` `본문:` `보낸 사람:`(`보낸이:` `보낸사람:` `발신자:`) `받는 사람:`(`받는이:` `받는사람:` `수신자:`)
+//!   `참조:` `숨은 참조:`(`숨은참조:` `비밀 참조:` `비밀참조:`) `첨부:`(`첨부 파일:` `첨부파일:`)
 //!   (영문 `subject: body: from: to: cc: bcc: attach:`). `제목:"월간 보고"`처럼 구문도 된다.
 //! - 기간: `기간:2026-01-01..2026-03-31`, 한쪽 생략(`..2026-03-31`), 하루(`기간:2026-01-01`),
 //!   `yyyymmdd`도 받는다. 날짜는 한국 시간 기준 하루 단위.
+//! - 상태 필터: `안읽음:예` `읽음:예` `첨부있음:예` `플래그:예` `고정:예` `중요도:높음|보통|낮음`
+//!   (`is:unread|read|flagged|pinned`, `has:attachment`).
 
 use crate::{Error, Result};
 
@@ -41,18 +44,96 @@ impl FieldName {
             Self::Attach => "attach",
         }
     }
+}
 
-    fn from_prefix(p: &str) -> Option<Self> {
-        Some(match p.to_lowercase().as_str() {
-            "제목" | "subject" => Self::Subject,
-            "본문" | "body" => Self::Body,
-            "보낸이" | "보낸사람" | "from" => Self::From,
-            "받는이" | "받는사람" | "to" => Self::To,
-            "참조" | "cc" => Self::Cc,
-            "숨은참조" | "bcc" => Self::Bcc,
-            "첨부" | "attach" => Self::Attach,
-            _ => return None,
-        })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixKind {
+    Field(FieldName),
+    Period,
+    Unread,
+    Read,
+    HasAttachment,
+    Flagged,
+    Pinned,
+    Importance,
+    IsState,
+    HasAttr,
+}
+
+/// 공백을 포함한 한글·영문 접두어 목록(긴 것부터 매칭).
+const PREFIXES: &[(&str, PrefixKind)] = &[
+    ("보낸 사람", PrefixKind::Field(FieldName::From)),
+    ("받는 사람", PrefixKind::Field(FieldName::To)),
+    ("숨은 참조", PrefixKind::Field(FieldName::Bcc)),
+    ("비밀 참조", PrefixKind::Field(FieldName::Bcc)),
+    ("첨부 파일", PrefixKind::Field(FieldName::Attach)),
+    ("첨부 있음", PrefixKind::HasAttachment),
+    ("읽지 않음", PrefixKind::Unread),
+    ("안 읽음", PrefixKind::Unread),
+    ("attachment", PrefixKind::Field(FieldName::Attach)),
+    ("importance", PrefixKind::Importance),
+    ("보낸사람", PrefixKind::Field(FieldName::From)),
+    ("받는사람", PrefixKind::Field(FieldName::To)),
+    ("숨은참조", PrefixKind::Field(FieldName::Bcc)),
+    ("비밀참조", PrefixKind::Field(FieldName::Bcc)),
+    ("첨부파일", PrefixKind::Field(FieldName::Attach)),
+    ("첨부있음", PrefixKind::HasAttachment),
+    ("읽지않음", PrefixKind::Unread),
+    ("subject", PrefixKind::Field(FieldName::Subject)),
+    ("flagged", PrefixKind::Flagged),
+    ("보낸이", PrefixKind::Field(FieldName::From)),
+    ("받는이", PrefixKind::Field(FieldName::To)),
+    ("발신자", PrefixKind::Field(FieldName::From)),
+    ("수신자", PrefixKind::Field(FieldName::To)),
+    ("안읽음", PrefixKind::Unread),
+    ("플래그", PrefixKind::Flagged),
+    ("중요도", PrefixKind::Importance),
+    ("attach", PrefixKind::Field(FieldName::Attach)),
+    ("period", PrefixKind::Period),
+    ("unread", PrefixKind::Unread),
+    ("pinned", PrefixKind::Pinned),
+    ("제목", PrefixKind::Field(FieldName::Subject)),
+    ("본문", PrefixKind::Field(FieldName::Body)),
+    ("발신", PrefixKind::Field(FieldName::From)),
+    ("수신", PrefixKind::Field(FieldName::To)),
+    ("참조", PrefixKind::Field(FieldName::Cc)),
+    ("첨부", PrefixKind::Field(FieldName::Attach)),
+    ("기간", PrefixKind::Period),
+    ("날짜", PrefixKind::Period),
+    ("읽음", PrefixKind::Read),
+    ("별표", PrefixKind::Flagged),
+    ("고정", PrefixKind::Pinned),
+    ("from", PrefixKind::Field(FieldName::From)),
+    ("body", PrefixKind::Field(FieldName::Body)),
+    ("date", PrefixKind::Period),
+    ("read", PrefixKind::Read),
+    ("flag", PrefixKind::Flagged),
+    ("bcc", PrefixKind::Field(FieldName::Bcc)),
+    ("pin", PrefixKind::Pinned),
+    ("has", PrefixKind::HasAttr),
+    ("to", PrefixKind::Field(FieldName::To)),
+    ("cc", PrefixKind::Field(FieldName::Cc)),
+    ("is", PrefixKind::IsState),
+];
+
+/// SQLite 행 속성 기반 상태 필터(색인 스키마를 바꾸지 않는다).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusFilter {
+    pub is_read: Option<bool>,
+    pub has_attachments: Option<bool>,
+    pub flagged: Option<bool>,
+    pub pinned: Option<bool>,
+    /// 0 낮음, 1 보통, 2 높음.
+    pub importance: Option<i64>,
+}
+
+impl StatusFilter {
+    pub fn is_empty(&self) -> bool {
+        self.is_read.is_none()
+            && self.has_attachments.is_none()
+            && self.flagged.is_none()
+            && self.pinned.is_none()
+            && self.importance.is_none()
     }
 }
 
@@ -72,6 +153,7 @@ pub struct ParsedQuery {
     pub date_from: Option<i64>,
     /// 받은 시각 상한(미포함, unix ms).
     pub date_to: Option<i64>,
+    pub filters: StatusFilter,
 }
 
 const KST_OFFSET_MS: i64 = 9 * 3600 * 1000;
@@ -134,7 +216,38 @@ fn parse_period(s: &str) -> Result<(Option<i64>, Option<i64>)> {
     }
 }
 
-/// 질의 문자열을 조항들로 나눈다.
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_lowercase().as_str() {
+        "예" | "네" | "있음" | "참" | "y" | "yes" | "true" | "1" | "on" => Some(true),
+        "아니오" | "아니요" | "없음" | "거짓" | "n" | "no" | "false" | "0" | "off" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// `chars[i..]`가 알려진 `접두어:`로 시작하면 `(PrefixKind, 콜론 다음 인덱스)`를 돌려준다.
+fn match_prefix(chars: &[char], i: usize) -> Option<(PrefixKind, usize)> {
+    for &(name, kind) in PREFIXES {
+        let nlen = name.chars().count();
+        if i + nlen >= chars.len() {
+            continue;
+        }
+        if chars[i + nlen] != ':' {
+            continue;
+        }
+        let matched = chars[i..i + nlen]
+            .iter()
+            .zip(name.chars())
+            .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()));
+        if matched {
+            return Some((kind, i + nlen + 1));
+        }
+    }
+    None
+}
+
+/// 질의 문자열을 조항들과 상태 필터로 나눈다.
 pub fn parse_query(q: &str) -> Result<ParsedQuery> {
     let mut out = ParsedQuery::default();
     let chars: Vec<char> = q.chars().collect();
@@ -144,30 +257,17 @@ pub fn parse_query(q: &str) -> Result<ParsedQuery> {
             i += 1;
             continue;
         }
-        // 접두어(필드:) 후보를 읽는다.
-        let start = i;
-        let mut prefix: Option<String> = None;
-        let mut j = i;
-        while j < chars.len() && !chars[j].is_whitespace() && chars[j] != '"' {
-            if chars[j] == ':' {
-                prefix = Some(chars[start..j].iter().collect());
-                break;
+        let prefix = match_prefix(&chars, i);
+        if let Some((_, next)) = prefix {
+            i = next;
+            // `보낸 사람: 홍길동`처럼 콜론 바로 뒤 공백 1개 이상이 있을 때, 다음이 또 다른 접두어가 아니면 값으로 읽는다.
+            let mut ws = i;
+            while ws < chars.len() && chars[ws].is_whitespace() {
+                ws += 1;
             }
-            j += 1;
-        }
-        let field;
-        let mut is_period = false;
-        match prefix.as_deref() {
-            Some(p) if FieldName::from_prefix(p).is_some() => {
-                field = FieldName::from_prefix(p);
-                i = j + 1;
+            if ws > i && ws < chars.len() && match_prefix(&chars, ws).is_none() {
+                i = ws;
             }
-            Some("기간" | "period" | "date") => {
-                field = None;
-                is_period = true;
-                i = j + 1;
-            }
-            _ => field = None,
         }
         // 값: 따옴표 구문 또는 공백까지.
         let (text, phrase) = if i < chars.len() && chars[i] == '"' {
@@ -187,16 +287,97 @@ pub fn parse_query(q: &str) -> Result<ParsedQuery> {
             i = k;
             (text, false)
         };
-        if is_period {
-            let (from, to) = parse_period(text.trim())?;
-            out.date_from = from;
-            out.date_to = to;
-        } else if !text.trim().is_empty() {
-            out.clauses.push(Clause {
-                field,
-                text,
-                phrase,
-            });
+        let trimmed = text.trim();
+        match prefix.map(|(k, _)| k) {
+            Some(PrefixKind::Period) => {
+                if !trimmed.is_empty() {
+                    let (from, to) = parse_period(trimmed)?;
+                    out.date_from = from;
+                    out.date_to = to;
+                }
+            }
+            Some(PrefixKind::Unread) => {
+                let v = parse_bool(trimmed).ok_or_else(|| {
+                    Error::Query(format!("안읽음 값이 잘못됐습니다: {trimmed} (예/아니오)"))
+                })?;
+                out.filters.is_read = Some(!v);
+            }
+            Some(PrefixKind::Read) => {
+                let v = parse_bool(trimmed).ok_or_else(|| {
+                    Error::Query(format!("읽음 값이 잘못됐습니다: {trimmed} (예/아니오)"))
+                })?;
+                out.filters.is_read = Some(v);
+            }
+            Some(PrefixKind::HasAttachment) => {
+                let v = parse_bool(trimmed).ok_or_else(|| {
+                    Error::Query(format!("첨부있음 값이 잘못됐습니다: {trimmed} (예/아니오)"))
+                })?;
+                out.filters.has_attachments = Some(v);
+            }
+            Some(PrefixKind::Flagged) => {
+                let v = parse_bool(trimmed).ok_or_else(|| {
+                    Error::Query(format!("플래그 값이 잘못됐습니다: {trimmed} (예/아니오)"))
+                })?;
+                out.filters.flagged = Some(v);
+            }
+            Some(PrefixKind::Pinned) => {
+                let v = parse_bool(trimmed).ok_or_else(|| {
+                    Error::Query(format!("고정 값이 잘못됐습니다: {trimmed} (예/아니오)"))
+                })?;
+                out.filters.pinned = Some(v);
+            }
+            Some(PrefixKind::Importance) => {
+                let imp = match trimmed.to_lowercase().as_str() {
+                    "높음" | "상" | "high" | "2" => 2,
+                    "보통" | "중" | "normal" | "1" => 1,
+                    "낮음" | "하" | "low" | "0" => 0,
+                    _ => {
+                        return Err(Error::Query(format!(
+                            "중요도 값이 잘못됐습니다: {trimmed} (높음/보통/낮음)"
+                        )));
+                    }
+                };
+                out.filters.importance = Some(imp);
+            }
+            Some(PrefixKind::IsState) => match trimmed.to_lowercase().as_str() {
+                "unread" | "안읽음" => out.filters.is_read = Some(false),
+                "read" | "읽음" => out.filters.is_read = Some(true),
+                "flagged" | "starred" | "플래그" => out.filters.flagged = Some(true),
+                "pinned" | "고정" => out.filters.pinned = Some(true),
+                _ => {
+                    return Err(Error::Query(format!(
+                        "상태 조건이 잘못됐습니다: is:{trimmed}"
+                    )));
+                }
+            },
+            Some(PrefixKind::HasAttr) => match trimmed.to_lowercase().as_str() {
+                "attachment" | "attachments" | "첨부" | "예" | "true" => {
+                    out.filters.has_attachments = Some(true);
+                }
+                _ => {
+                    return Err(Error::Query(format!(
+                        "속성 조건이 잘못됐습니다: has:{trimmed}"
+                    )));
+                }
+            },
+            Some(PrefixKind::Field(f)) => {
+                if !trimmed.is_empty() {
+                    out.clauses.push(Clause {
+                        field: Some(f),
+                        text,
+                        phrase,
+                    });
+                }
+            }
+            None => {
+                if !trimmed.is_empty() {
+                    out.clauses.push(Clause {
+                        field: None,
+                        text,
+                        phrase,
+                    });
+                }
+            }
         }
     }
     Ok(out)
@@ -235,6 +416,37 @@ mod tests {
                 clause(Some(FieldName::Attach), "견적서", false)
             ]
         );
+    }
+
+    #[test]
+    fn spaced_korean_prefixes_and_status_filters() {
+        let q = parse_query(
+            r#"보낸 사람:홍길동 받는 사람: 김철수 비밀 참조:"감사 팀" 첨부 파일:견적 안읽음:예 첨부있음:예 플래그:예 고정:예 중요도:높음"#,
+        )
+        .unwrap();
+        assert_eq!(
+            q.clauses,
+            [
+                clause(Some(FieldName::From), "홍길동", false),
+                clause(Some(FieldName::To), "김철수", false),
+                clause(Some(FieldName::Bcc), "감사 팀", true),
+                clause(Some(FieldName::Attach), "견적", false),
+            ]
+        );
+        assert_eq!(
+            q.filters,
+            StatusFilter {
+                is_read: Some(false),
+                has_attachments: Some(true),
+                flagged: Some(true),
+                pinned: Some(true),
+                importance: Some(2),
+            }
+        );
+
+        let q2 = parse_query("is:read has:attachment").unwrap();
+        assert_eq!(q2.filters.is_read, Some(true));
+        assert_eq!(q2.filters.has_attachments, Some(true));
     }
 
     #[test]

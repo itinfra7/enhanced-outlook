@@ -427,6 +427,61 @@ pub fn sorted_ids_cached(st: &AppState, folder_id: i64, s: ListSort) -> CmdResul
     Ok(ids)
 }
 
+/// 검색 공통 실행(텍스트는 tantivy, 상태 필터는 SQLite). `(페이지 ID들, 전체 일치 수)`.
+pub fn search_ids(
+    st: &AppState,
+    query: &str,
+    folder_id: Option<i64>,
+    offset: usize,
+    limit: usize,
+) -> CmdResult<(Vec<i64>, usize)> {
+    let parsed = eo_search::parse_query(query).map_err(err)?;
+    let filter = eo_store::MessageFilter {
+        is_read: parsed.filters.is_read,
+        has_attachments: parsed.filters.has_attachments,
+        flagged: parsed.filters.flagged,
+        pinned: parsed.filters.pinned,
+        importance: parsed.filters.importance,
+    };
+    if filter.is_empty() {
+        let opts = SearchOptions {
+            folder: folder_id.and_then(|f| u64::try_from(f).ok()),
+            limit,
+            offset,
+            sort: Sort::Newest,
+        };
+        let r = st.search.search(query, &opts).map_err(err)?;
+        let ids: Vec<i64> = r
+            .ids
+            .iter()
+            .filter_map(|&id| i64::try_from(id).ok())
+            .collect();
+        return Ok((ids, r.total));
+    }
+    let all = if parsed.clauses.is_empty() {
+        st.store
+            .filtered_message_ids(folder_id, parsed.date_from, parsed.date_to, &filter)
+            .map_err(err)?
+    } else {
+        let opts = SearchOptions {
+            folder: folder_id.and_then(|f| u64::try_from(f).ok()),
+            limit: 100_000,
+            offset: 0,
+            sort: Sort::Newest,
+        };
+        let r = st.search.search(query, &opts).map_err(err)?;
+        let raw_ids: Vec<i64> = r
+            .ids
+            .iter()
+            .filter_map(|&id| i64::try_from(id).ok())
+            .collect();
+        st.store.filter_ids(&raw_ids, &filter).map_err(err)?
+    };
+    let total = all.len();
+    let page = all.into_iter().skip(offset).take(limit).collect();
+    Ok((page, total))
+}
+
 /// 검색(계획서 8장): tantivy에서 ID만 받아 목록 행은 SQLite에서 채운다(8.3).
 #[tauri::command]
 pub async fn search(
@@ -439,21 +494,10 @@ pub async fn search(
     blocking(move || {
         let t = Instant::now();
         let st = app.state::<AppState>();
-        let opts = SearchOptions {
-            folder: folder_id.and_then(|f| u64::try_from(f).ok()),
-            limit: limit.min(1000),
-            offset,
-            sort: Sort::Newest,
-        };
-        let r = st.search.search(&query, &opts).map_err(err)?;
-        let ids: Vec<i64> = r
-            .ids
-            .iter()
-            .filter_map(|&id| i64::try_from(id).ok())
-            .collect();
+        let (ids, total) = search_ids(&st, &query, folder_id, offset, limit.min(1000))?;
         let rows = st.store.rows_by_ids(&ids).map_err(err)?;
         Ok(Page {
-            total: r.total,
+            total,
             offset,
             rows: rows.into_iter().map(RowView::from).collect(),
             ms: ms_since(t),
@@ -880,6 +924,13 @@ async fn forward_events(app: AppHandle, mut rx: broadcast::Receiver<Event>) {
                 });
                 if !on {
                     crate::cleanup::maybe_run(&app);
+                    // HCL Domino가 먼저 가져온 리다이렉트 사본도 Outlook 원문이 도착하면 바로 지운다.
+                    let app_r = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::redirects::maybe_remove(&app_r).await;
+                        crate::tempbox::cleanup_expired(&app_r).await;
+                        crate::notes::sync_bg(&app_r).await;
+                    });
                     // 임시 보관함 행이 없는 작성 중 메일·올릴 것이 남은 메일(0.7.0, 처음 동기화로 임시 보관함이 생긴 뒤 등).
                     crate::compose::prepare_drafts(&app);
                     // 새 메일 알림·작업 표시줄 배지(0.6.0).
@@ -1161,6 +1212,7 @@ pub async fn logout(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()>
     stop_engine(&mut session);
     session.username = None;
     state.client().forget();
+    crate::avatar::clear_cache();
     applog::info("로그아웃");
     update_status(&app, |s| {
         *s = Status {

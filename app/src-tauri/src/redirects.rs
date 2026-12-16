@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eo_owa::domino::Mailbox;
 use serde::Serialize;
@@ -25,6 +26,15 @@ const MAX_PER_RUN: usize = 200;
 
 /// 서버 확인에서 Notes 메일로 나와 건너뛴 문서(앱을 다시 켤 때까지 다시 열지 않는다).
 static SKIPPED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Outlook·Domino 동기화가 동시에 끝나도 겹쳐 돌지 않게 막는다.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct RunGuard;
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,12 +111,17 @@ fn notes_internal(memo: &eo_owa::notes::Memo) -> bool {
     !sender_text.is_empty() || hiden_from.to_ascii_uppercase().starts_with("CN=")
 }
 
-/// HCL Domino 확인이 끝날 때마다(설정을 켰을 때만): 짝이 확실한 사본을 서버·로컬에서 지운다.
+/// HCL Domino·Outlook 확인이 끝날 때마다(설정을 켰을 때만): 짝이 확실한 사본을 서버·로컬에서 지운다.
+/// 다른 PC·클라이언트에서 이미 서버 삭제되어 로컬 보관으로만 남은 사본도 로컬에서 함께 정리한다.
 pub async fn maybe_remove(app: &AppHandle) {
     let st = app.state::<AppState>();
     if !lock(&st.settings).domino.remove_redirects {
         return;
     }
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _guard = RunGuard;
     let handle = app.clone();
     let scanned = tauri::async_runtime::spawn_blocking(move || {
         let st = handle.state::<AppState>();
@@ -127,42 +142,50 @@ pub async fn maybe_remove(app: &AppHandle) {
     if copies.is_empty() {
         return;
     }
-    // 서버에서 한 통씩 다시 확인(Notes 안에서 보낸 메일은 남긴다).
-    let mut sure = Vec::new();
+    let mut local_only = Vec::new();
+    let mut on_server = Vec::new();
     for c in copies.into_iter().take(MAX_PER_RUN) {
-        match st.domino.memo(&c.domino.unid).await {
-            Ok(memo) if !notes_internal(&memo) => sure.push(c),
-            Ok(_) => {
-                applog::warn(format!(
-                    "HCL Domino 리다이렉트 사본 아님(Notes 메일, 남김): {}",
-                    c.domino.subject
-                ));
-                // 문서를 열면 서버가 'new'를 지운다: 안읽음이었으면 되돌린다.
-                if st
-                    .store
-                    .domino_item(&c.domino.unid)
-                    .ok()
-                    .flatten()
-                    .and_then(|i| i.srv_new)
-                    == Some(true)
-                {
-                    let _ = st
-                        .domino
-                        .mark_unread(std::slice::from_ref(&c.domino.noteid))
-                        .await;
-                }
-                lock(&SKIPPED)
-                    .get_or_insert_with(HashSet::new)
-                    .insert(c.domino.unid.clone());
-            }
-            Err(e) => {
-                applog::warn(format!("HCL Domino 리다이렉트 사본 확인 실패: {e}"));
-                return;
-            }
+        if c.domino.server_deleted {
+            local_only.push(c);
+        } else {
+            on_server.push(c);
         }
     }
-    if sure.is_empty() {
-        return;
+    // 서버에 아직 남아 있는 사본: 로그인 상태에서만 한 통씩 다시 확인(Notes 안에서 보낸 메일은 남긴다).
+    let mut sure = Vec::new();
+    if st.domino.is_logged_in() {
+        for c in on_server {
+            match st.domino.memo(&c.domino.unid).await {
+                Ok(memo) if !notes_internal(&memo) => sure.push(c),
+                Ok(_) => {
+                    applog::warn(format!(
+                        "HCL Domino 리다이렉트 사본 아님(Notes 메일, 남김): {}",
+                        c.domino.subject
+                    ));
+                    // 문서를 열면 서버가 'new'를 지운다: 안읽음이었으면 되돌린다.
+                    if st
+                        .store
+                        .domino_item(&c.domino.unid)
+                        .ok()
+                        .flatten()
+                        .and_then(|i| i.srv_new)
+                        == Some(true)
+                    {
+                        let _ = st
+                            .domino
+                            .mark_unread(std::slice::from_ref(&c.domino.noteid))
+                            .await;
+                    }
+                    lock(&SKIPPED)
+                        .get_or_insert_with(HashSet::new)
+                        .insert(c.domino.unid.clone());
+                }
+                Err(e) => {
+                    applog::warn(format!("HCL Domino 리다이렉트 사본 확인 실패: {e}"));
+                    break;
+                }
+            }
+        }
     }
     // 메일함별로 지운 메일로 → 지운 메일에서 완전 삭제.
     let mut done: Vec<&eo_sync::RedirectCopy> = Vec::new();
@@ -189,6 +212,8 @@ pub async fn maybe_remove(app: &AppHandle) {
             }
         }
     }
+    let server_deleted_count = done.len();
+    done.extend(local_only.iter());
     if done.is_empty() {
         return;
     }
@@ -210,7 +235,9 @@ pub async fn maybe_remove(app: &AppHandle) {
         Err(e) => applog::warn(format!("HCL Domino 리다이렉트 사본 로컬 삭제 실패: {e}")),
     }
     applog::info(format!(
-        "HCL Domino 리다이렉트 사본 {}통 삭제(서버·로컬, Outlook 메일은 그대로): {}{}",
+        "HCL Domino 리다이렉트 사본 {}통 삭제(서버 {}·로컬 {}, Outlook 메일은 그대로): {}{}",
+        done.len(),
+        server_deleted_count,
         done.len(),
         subjects.join(" · "),
         if done.len() > subjects.len() {
@@ -219,7 +246,9 @@ pub async fn maybe_remove(app: &AppHandle) {
             ""
         }
     ));
-    if let Ok((Some(u), _)) = st.domino.quota().await {
+    if server_deleted_count > 0
+        && let Ok((Some(u), _)) = st.domino.quota().await
+    {
         crate::domino::set_quota_used(app, u);
     }
 }

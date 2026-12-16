@@ -36,6 +36,8 @@ pub struct RowView {
     pub subject: String,
     /// 보낸 사람 표시 이름(없으면 주소).
     pub from: String,
+    /// 보낸 사람 이메일 주소(프로필 사진용).
+    pub from_addr: String,
     /// 받는 사람 표시(보낸 편지함용, 앞 3명).
     pub to: String,
     pub date: i64,
@@ -188,7 +190,12 @@ pub fn folder_tree(store: &Store) -> eo_store::Result<Vec<FolderView>> {
         boxes: &HashMap<i64, String>,
         out: &mut Vec<FolderView>,
     ) {
-        for f in all.iter().filter(|f| f.is_mail && f.parent_id == parent) {
+        for f in all.iter().filter(|f| {
+            f.is_mail
+                && f.parent_id == parent
+                && !(depth == 0
+                    && (f.name == eo_store::TEMPBOX_FOLDER || f.name == eo_store::NOTES_FOLDER))
+        }) {
             let c = counts.get(&f.id).cloned().unwrap_or_default();
             out.push(FolderView {
                 id: f.id,
@@ -262,6 +269,7 @@ impl From<RowLite> for RowView {
             folder_id: r.folder_id,
             subject: r.subject.unwrap_or_default(),
             from: name_or_addr(r.from_name.as_deref(), r.from_addr.as_deref()),
+            from_addr: r.from_addr.unwrap_or_default(),
             to: r
                 .to_list
                 .as_deref()

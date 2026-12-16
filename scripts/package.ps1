@@ -35,3 +35,26 @@ if ($others.Count -gt 0) {
 }
 $size = (Get-Item (Join-Path $dir 'EnhancedOutlook.exe')).Length / 1MB
 Write-Host ("배포판: {0}\EnhancedOutlook.exe ({1:N1} MB)" -f (Resolve-Path $dir).Path, $size) -ForegroundColor Green
+
+# 소스 배포판: target\dist-src\EnhancedOutlook-{버전}\ (git 추적 파일만, .git·target·node_modules 제외).
+# 구버전 폴더는 지우지 않는다.
+$srcDist = Join-Path 'target\dist-src' "EnhancedOutlook-$version"
+if (Test-Path $srcDist) { Remove-Item -Recurse -Force $srcDist }
+New-Item -ItemType Directory -Force $srcDist | Out-Null
+$srcDistAbs = (Resolve-Path $srcDist).Path
+$tracked = @(git ls-files)
+if ($LASTEXITCODE -ne 0 -or $tracked.Count -eq 0) {
+    Write-Host '실패: git ls-files로 소스 목록을 읽지 못했습니다' -ForegroundColor Red
+    exit 1
+}
+foreach ($rel in $tracked) {
+    if (-not (Test-Path -LiteralPath $rel -PathType Leaf)) { continue }
+    $dst = Join-Path $srcDistAbs ($rel -replace '/', '\')
+    $parent = Split-Path $dst -Parent
+    if (-not (Test-Path -LiteralPath $parent)) {
+        [IO.Directory]::CreateDirectory($parent) | Out-Null
+    }
+    Copy-Item -LiteralPath $rel -Destination $dst -Force
+}
+$srcSize = ((Get-ChildItem -Recurse -File $srcDistAbs | Measure-Object -Property Length -Sum).Sum) / 1MB
+Write-Host ("소스 배포판: {0} ({1}개 파일, {2:N2} MB)" -f $srcDistAbs, $tracked.Count, $srcSize) -ForegroundColor Green

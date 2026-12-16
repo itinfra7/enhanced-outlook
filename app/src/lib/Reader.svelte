@@ -8,6 +8,8 @@
   import type { MessageView } from './types';
   import { zoomInFrame } from './zoom';
   import { printMessage } from './print';
+  import Modal from './Modal.svelte';
+  import Avatar from './Avatar.svelte';
 
   interface Props {
     msg: MessageView | null;
@@ -22,7 +24,7 @@
     online: boolean;
     /** 검색 결과에서 연 메일이면 본문에서 칠할 검색어 */
     highlight?: string[];
-    oncompose: (kind: 'reply' | 'reply_all' | 'forward' | 'copy') => void;
+    oncompose: (kind: 'reply' | 'reply_all' | 'forward' | 'copy', keepRecipients?: boolean) => void;
     /** 연결문서를 새로 가져와 내용이 바뀌었다(메일을 다시 연다) */
     onlinkedchanged?: () => void;
   }
@@ -45,12 +47,22 @@
 
   let expanded = $state(false);
   let imgMenu = $state(false);
+  let askCopyRecipients = $state(false);
 
   $effect(() => {
     void msg?.id;
     expanded = false;
     imgMenu = false;
+    askCopyRecipients = false;
   });
+
+  function startCopy() {
+    if (msg && (msg.to.trim() || msg.cc.trim() || msg.bcc.trim())) {
+      askCopyRecipients = true;
+    } else {
+      oncompose('copy', false);
+    }
+  }
 
   // 연결문서(1.2.0): 메일을 열 때마다 새로 가져온다. 바뀌었으면 메일을 다시 연다(같은 메일을 다시 그릴 때는 다시
   // 가져오지 않는다). 못 가져오면 저장해 둔 마지막 내용이 본문에 그대로 있다.
@@ -148,8 +160,8 @@
           <button class="mini" title="전달 (Ctrl+F)" onclick={() => oncompose('forward')}>↪ 전달</button>
           <button
             class="mini"
-            title="이 메일의 제목·본문·첨부로 새 메일 쓰기(받는 사람은 비움)"
-            onclick={() => oncompose('copy')}>✎ 새로 작성</button
+            title="이 메일의 내용으로 새 메일 쓰기"
+            onclick={startCopy}>✎ 새로 작성</button
           >
         {/if}
         <button class="mini" title="인쇄 (Ctrl+P)" onclick={() => msg && printMessage(msg)}>인쇄</button>
@@ -163,15 +175,20 @@
           {msg.origin === 'html' ? 'HTML 백업에서 복원한 메일' : msg.origin.startsWith('domino') ? 'HCL Domino 메일' : '가져온 메일'}
         </div>
       {/if}
-      <div class="meta" class:clamp={longHeader && !expanded}>
-        <div><span class="k">보낸 사람</span><span class="v">{@render marked(msg.from)}</span></div>
-        <div><span class="k">날짜</span><span class="v">{fullDate(msg.date)}</span></div>
-        {#if msg.to}<div><span class="k">받는 사람</span><span class="v">{msg.to}</span></div>{/if}
-        {#if msg.cc}<div><span class="k">참조</span><span class="v">{msg.cc}</span></div>{/if}
-        {#if msg.bcc}<div><span class="k">숨은 참조</span><span class="v">{msg.bcc}</span></div>{/if}
-        {#if msg.replyTo && msg.replyTo !== msg.from}
-          <div><span class="k">회신 주소</span><span class="v">{msg.replyTo}</span></div>
+      <div class="meta-wrap">
+        {#if !msg.origin?.startsWith('domino') && msg.sender}
+          <Avatar email={msg.sender} name={msg.from} size={40} />
         {/if}
+        <div class="meta" class:clamp={longHeader && !expanded}>
+          <div><span class="k">보낸 사람</span><span class="v">{@render marked(msg.from)}</span></div>
+          <div><span class="k">날짜</span><span class="v">{fullDate(msg.date)}</span></div>
+          {#if msg.to}<div><span class="k">받는 사람</span><span class="v">{msg.to}</span></div>{/if}
+          {#if msg.cc}<div><span class="k">참조</span><span class="v">{msg.cc}</span></div>{/if}
+          {#if msg.bcc}<div><span class="k">숨은 참조</span><span class="v">{msg.bcc}</span></div>{/if}
+          {#if msg.replyTo && msg.replyTo !== msg.from}
+            <div><span class="k">회신 주소</span><span class="v">{msg.replyTo}</span></div>
+          {/if}
+        </div>
       </div>
       {#if longHeader}
         <button class="link" onclick={() => (expanded = !expanded)}>
@@ -242,6 +259,30 @@
     srcdoc={doc}
     onload={frameLoaded}
   ></iframe>
+  {#if askCopyRecipients}
+    <Modal title="새로 작성" onclose={() => (askCopyRecipients = false)}>
+      <p style="margin: 4px 0 8px; line-height: 1.5">
+        이 메일에 받는 사람·참조·숨은 참조가 있습니다. 그대로 유지할까요?
+      </p>
+      {#snippet footer()}
+        <button class="btn" onclick={() => (askCopyRecipients = false)}>취소</button>
+        <button
+          class="btn"
+          onclick={() => {
+            askCopyRecipients = false;
+            oncompose('copy', false);
+          }}>비우고 작성</button
+        >
+        <button
+          class="btn primary"
+          onclick={() => {
+            askCopyRecipients = false;
+            oncompose('copy', true);
+          }}>유지하고 작성</button
+        >
+      {/snippet}
+    </Modal>
+  {/if}
 </article>
 
 <style>
@@ -311,7 +352,15 @@
     background: #fff4ce;
   }
 
+  .meta-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
   .meta {
+    flex: 1;
+    min-width: 0;
     display: grid;
     gap: 2px;
     font-size: 12.5px;

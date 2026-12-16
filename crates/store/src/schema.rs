@@ -283,6 +283,24 @@ CREATE TABLE linked_docs (
     r#"
 UPDATE messages SET eml_hash = NULL WHERE is_draft = 1 AND server_item_id IS NOT NULL;
 "#,
+    // 19: 메모장(1.5.0 사용자 요청). 서버 '메모장' 폴더와 양방향 동기화되는 순수 텍스트 메모.
+    //     로컬에 캐시해 오프라인에서도 바로 읽고 쓸 수 있다.
+    r#"
+CREATE TABLE notes (
+  id              TEXT PRIMARY KEY,
+  server_item_id  TEXT UNIQUE,
+  change_key      TEXT,
+  title           TEXT NOT NULL DEFAULT '',
+  body            TEXT NOT NULL DEFAULT '',
+  color           TEXT NOT NULL DEFAULT 'yellow',
+  pinned          INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  dirty           INTEGER NOT NULL DEFAULT 0,
+  deleted         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX ix_notes_order ON notes(deleted, pinned DESC, updated_at DESC);
+"#,
 ];
 
 /// 새 메일 행 번호(지운 번호를 다시 쓰지 않는다, 마이그레이션 16). `INSERT INTO messages(id, …)`의 값 자리에 쓴다.

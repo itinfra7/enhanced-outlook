@@ -9,6 +9,7 @@
   import Compose from './compose/Compose.svelte';
   import { printMessage } from './print';
   import Reader from './Reader.svelte';
+  import AvatarModal from './AvatarModal.svelte';
   import type { MessagesChanged, MessageView, Status } from './types';
 
   interface Props {
@@ -116,13 +117,14 @@
       })}
     {online}
     onlinkedchanged={() => void load(msg?.remoteAllowed ?? false)}
-    oncompose={(kind) =>
+    oncompose={(kind, keepRecipients) =>
       void run(async () => {
-        composeId = await api.composeNew(kind, messageId);
+        composeId = await api.composeNew(kind, messageId, keepRecipients);
       })}
   />
   {/if}
   {#if note}<div class="toast" role="status">{note}</div>{/if}
+  <AvatarModal ontoast={toast} />
 </div>
 
 <style>

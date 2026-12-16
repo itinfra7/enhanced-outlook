@@ -172,6 +172,10 @@ fn text_of(f: &eo_owa::domino::Fetched) -> String {
 
 /// 문서를 받아 본문에 붙일 덩어리로 만든다.
 async fn build(st: &AppState, url: &str) -> Result<String, String> {
+    build_with_label(st, url, LABEL).await
+}
+
+async fn build_with_label(st: &AppState, url: &str, label: &str) -> Result<String, String> {
     let d = &st.domino;
     let page = d.fetch_linked(url).await.map_err(|e| e.to_string())?;
     if page.data.len() > MAX_DOC {
@@ -233,5 +237,41 @@ async fn build(st: &AppState, url: &str) -> Result<String, String> {
         }
         images.insert(u.clone(), data);
     }
-    Ok(linked::assemble(&doc.body, &css, &images, LABEL, &urls))
+    Ok(linked::assemble(&doc.body, &css, &images, label, &urls))
+}
+
+/// HCL Domino 식단(동작) 페이지 주소.
+pub const MEAL_URL: &str = "https://hintapp02.skbroadband.com/board/mealmenubbs.nsf/viWeekTableByCategory/%EB%8F%99%EC%9E%91?OpenDocument";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MealView {
+    pub html: String,
+    pub url: String,
+    pub fetched_at: i64,
+}
+
+/// HCL Domino 식단 페이지를 세션 쿠키로 가져와 독립 HTML 문서로 돌려준다.
+#[tauri::command]
+pub async fn domino_meal(app: AppHandle) -> CmdResult<MealView> {
+    let st = app.state::<AppState>();
+    if !lock(&st.settings).domino.enabled {
+        return Err("HCL Domino 연동이 꺼져 있습니다".into());
+    }
+    if !st.domino.is_logged_in() {
+        return Err("HCL Domino에 로그인하면 식단을 볼 수 있습니다".into());
+    }
+    let frag = build_with_label(&st, MEAL_URL, "").await?;
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\
+         <style>html,body{{margin:0;padding:12px 16px;background:#fff;color:#222;font-family:'맑은 고딕','Malgun Gothic',sans-serif;font-size:13px;line-height:1.5}}\
+         #eo-linked-title{{display:none}}table{{border-collapse:collapse;max-width:100%}}img{{max-width:100%;height:auto}}</style>\
+         </head><body>{frag}</body></html>"
+    );
+    Ok(MealView {
+        html,
+        url: MEAL_URL.to_owned(),
+        fetched_at: crate::commands::now_ms(),
+    })
 }

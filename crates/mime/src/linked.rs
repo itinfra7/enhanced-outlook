@@ -535,6 +535,9 @@ pub fn assemble(
         body = body.replace(&format!("\"{u}\""), &format!("\"{to}\""));
         css = css.replace(&format!("\"{u}\""), &format!("\"{to}\""));
     }
+    if label.is_empty() {
+        return format!("<style>{css}</style><div id=\"eo-linked\">{body}</div>");
+    }
     format!(
         "<div id=\"eo-linked-wrap\" style=\"margin-top:28px\">\
          <hr style=\"border:0;border-top:2px dashed #b8b8b8;margin:0 0 6px\">\

@@ -142,6 +142,8 @@ pub fn apply_cycle(
                         let p = guarded(&row, p, guard);
                         // 초안은 내용이 바뀐다(웹메일에서 고침 등): 원문을 다시 받는다. 다른 메일은 변경 표시가
                         // 읽음·플래그로도 바뀌어 원문은 그대로 둔다.
+                        // 주의: 여기서 로컬 drafts 행을 지우면 사용자가 작성 창에서 쓰는 도중 동기화가 돌 때
+                        // "작성 중 메일이 없습니다" 오류가 난다(절대 지우지 않는다).
                         if (p.is_draft || row.props.is_draft)
                             && row.change_key.as_deref() != ck
                             && let Some(h) = tx.invalidate_eml(row.id)?

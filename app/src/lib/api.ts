@@ -7,6 +7,9 @@ import type {
   Cleanup,
   ListSort,
   LinkedRefresh,
+  MealView,
+  NoteView,
+  TempBoxView,
   DraftSave,
   DraftView,
   DupFound,
@@ -41,6 +44,20 @@ export const api = {
     invoke<Opened>('open_message', { id, allowRemote }),
   prefetch: (ids: number[]) => invoke<void>('prefetch', { ids }),
   linkedRefresh: (id: number) => invoke<LinkedRefresh>('linked_refresh', { id }),
+  dominoMeal: () => invoke<MealView>('domino_meal'),
+  tempboxList: () => invoke<TempBoxView>('tempbox_list'),
+  tempboxPick: (folder: boolean) => invoke<string[]>('tempbox_pick', { folder }),
+  tempboxUpload: (paths: string[]) => invoke<TempBoxView>('tempbox_upload', { paths }),
+  tempboxDownload: (id: string) => invoke<string | null>('tempbox_download', { id }),
+  tempboxDelete: (id: string) => invoke<TempBoxView>('tempbox_delete', { id }),
+  notesList: () => invoke<NoteView[]>('notes_list'),
+  noteCreate: (color?: string) => invoke<NoteView>('note_create', { color: color ?? null }),
+  noteSave: (id: string, title: string, body: string, color: string, pinned: boolean, sync: boolean) =>
+    invoke<NoteView>('note_save', { id, title, body, color, pinned, sync }),
+  noteDelete: (id: string) => invoke<void>('note_delete', { id }),
+  notesSync: () => invoke<NoteView[]>('notes_sync'),
+  saveSenderPhoto: (email: string, name: string) =>
+    invoke<string | null>('save_sender_photo', { email, name }),
   openMessageWindow: (id: number) => invoke<void>('open_message_window', { id }),
   appStatus: () => invoke<Status>('app_status'),
   // 외부 이미지 허용: kind는 보낸 사람 주소('sender') 또는 도메인('domain'). 맞춘 값을 돌려준다.
@@ -92,8 +109,11 @@ export const api = {
   importStart: (paths: string[]) => invoke<void>('import_start', { paths }),
   importCancel: () => invoke<void>('import_cancel'),
   // 작성(6단계)
-  composeNew: (kind: 'new' | 'reply' | 'reply_all' | 'forward' | 'copy', refId: number | null) =>
-    invoke<number>('compose_new', { kind, refId }),
+  composeNew: (
+    kind: 'new' | 'reply' | 'reply_all' | 'forward' | 'copy',
+    refId: number | null,
+    keepRecipients = false,
+  ) => invoke<number>('compose_new', { kind, refId, keepRecipients }),
   composePopout: (draftId: number) => invoke<void>('compose_popout', { draftId }),
   composeInWindow: (draftId: number) => invoke<boolean>('compose_in_window', { draftId }),
   openDraft: (messageId: number) => invoke<number>('open_draft', { messageId }),

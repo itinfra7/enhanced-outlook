@@ -590,50 +590,52 @@ impl Engine {
     }
 
     /// 작성 중 메일을 서버 임시 보관함에 올린다(작업 큐 `draft_save`). 네트워크 오류는 `Err`(다시 시도),
-    /// 서버가 거부하면 `Rejected`.
+    /// 서버가 거부하면 `Rejected`. 올리는 동안 사용자가 다시 고쳤으면(`server_dirty`) 최신 내용을 바로 한 번 더 올린다.
     pub(crate) async fn save_draft_to_server(&self, draft_id: i64) -> Result<Outcome> {
-        let Some(d) = self.store().draft(draft_id)? else {
-            return Ok(Outcome::Done); // 보냈거나 버림
-        };
-        if d.state == draft_state::OUTBOX || (!d.server_dirty && d.server_draft_id.is_some()) {
-            return Ok(Outcome::Done);
-        }
-        let version = d.updated_at;
-        let result = async {
-            let (item, kind, body) = self.prepare_server_draft(&d).await?;
-            let (to, cc, bcc) = (addrs(&d.to), addrs(&d.cc), addrs(&d.bcc));
-            let saved = self
-                .client()
-                .update_draft(&item, &fields(&d, &to, &cc, &bcc, &body), &kind, false)
-                .await?;
-            Ok::<ItemId, Error>(saved.unwrap_or(item))
-        }
-        .await;
-        match result {
-            Ok(id) => {
-                self.store().finish_draft_upload(
-                    d.id,
-                    &id.id,
-                    id.change_key.as_deref(),
-                    version,
-                )?;
-                if let Some(mid) = d.message_id
-                    && let Some(row) = self.store().message(mid)?
-                {
-                    self.emit(Event::MessagesChanged {
-                        folder_id: row.folder_id,
-                        message_ids: vec![mid],
-                    });
+        for _ in 0..8 {
+            let Some(d) = self.store().draft(draft_id)? else {
+                return Ok(Outcome::Done); // 보냈거나 버림
+            };
+            if d.state == draft_state::OUTBOX || (!d.server_dirty && d.server_draft_id.is_some()) {
+                return Ok(Outcome::Done);
+            }
+            let version = d.updated_at;
+            let result = async {
+                let (item, kind, body) = self.prepare_server_draft(&d).await?;
+                let (to, cc, bcc) = (addrs(&d.to), addrs(&d.cc), addrs(&d.bcc));
+                let saved = self
+                    .client()
+                    .update_draft(&item, &fields(&d, &to, &cc, &bcc, &body), &kind, false)
+                    .await?;
+                Ok::<ItemId, Error>(saved.unwrap_or(item))
+            }
+            .await;
+            match result {
+                Ok(id) => {
+                    self.store().finish_draft_upload(
+                        d.id,
+                        &id.id,
+                        id.change_key.as_deref(),
+                        version,
+                    )?;
+                    if let Some(mid) = d.message_id
+                        && let Some(row) = self.store().message(mid)?
+                    {
+                        self.emit(Event::MessagesChanged {
+                            folder_id: row.folder_id,
+                            message_ids: vec![mid],
+                        });
+                    }
+                    self.emit(Event::DraftsChanged);
                 }
-                self.emit(Event::DraftsChanged);
-                Ok(Outcome::Done)
+                Err(e) if crate::ops::transient(&e) => return Err(e),
+                Err(Error::Owa(eo_owa::Error::LoginRequired)) => {
+                    return Err(Error::Owa(eo_owa::Error::LoginRequired));
+                }
+                Err(e) => return Ok(Outcome::Rejected(e.to_string())),
             }
-            Err(e) if crate::ops::transient(&e) => Err(e),
-            Err(Error::Owa(eo_owa::Error::LoginRequired)) => {
-                Err(Error::Owa(eo_owa::Error::LoginRequired))
-            }
-            Err(e) => Ok(Outcome::Rejected(e.to_string())),
         }
+        Ok(Outcome::Done)
     }
 
     /// 작성 중 메일 하나를 보낸다. 네트워크 오류는 `Err`(다시 시도), 서버가 거부하면 `Fatal`.

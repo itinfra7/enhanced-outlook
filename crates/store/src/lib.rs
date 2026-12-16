@@ -13,6 +13,7 @@ mod import;
 mod linked;
 mod local;
 mod model;
+mod notes;
 mod ops;
 mod schema;
 mod time;
@@ -21,6 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+
+/// 임시 파일함 서버 폴더 이름(일반 메일 트리·색인·자동 원문 큐에서 제외).
+pub const TEMPBOX_FOLDER: &str = "임시 파일함 - EO";
+/// 메모장 서버 폴더 이름(일반 메일 트리·색인·자동 원문 큐에서 제외).
+pub const NOTES_FOLDER: &str = "메모장 - EO";
 
 pub use activity::ActivityOp;
 pub use domino::{
@@ -40,6 +46,53 @@ pub use model::{
     AddressLists, BatchProgress, EmlTodo, FolderCounts, FolderRow, IndexTodo, MessageProps,
     MessageRow, OpRow, OpSummary, PendingGuard, RowLite, ServerFolder, server_state,
 };
+pub use notes::NoteRow;
+
+/// 메일 상태 필터(검색의 `안읽음:`·`첨부있음:`·`플래그:`·`고정:`·`중요도:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageFilter {
+    pub is_read: Option<bool>,
+    pub has_attachments: Option<bool>,
+    pub flagged: Option<bool>,
+    pub pinned: Option<bool>,
+    pub importance: Option<i64>,
+}
+
+impl MessageFilter {
+    pub fn is_empty(&self) -> bool {
+        self.is_read.is_none()
+            && self.has_attachments.is_none()
+            && self.flagged.is_none()
+            && self.pinned.is_none()
+            && self.importance.is_none()
+    }
+}
+
+fn push_filter_sql(sql: &mut String, args: &mut Vec<i64>, f: &MessageFilter) {
+    if let Some(v) = f.is_read {
+        sql.push_str(" AND is_read = ?");
+        args.push(i64::from(v));
+    }
+    if let Some(v) = f.has_attachments {
+        sql.push_str(" AND has_attachments = ?");
+        args.push(i64::from(v));
+    }
+    if let Some(v) = f.flagged {
+        if v {
+            sql.push_str(" AND flag = 1");
+        } else {
+            sql.push_str(" AND flag != 1");
+        }
+    }
+    if let Some(v) = f.pinned {
+        sql.push_str(" AND pinned = ?");
+        args.push(i64::from(v));
+    }
+    if let Some(imp) = f.importance {
+        sql.push_str(" AND importance = ?");
+        args.push(imp);
+    }
+}
 pub use ops::{
     MAX_ITEM_ERRORS, OP_COPY, OP_DELETE, OP_DRAFT_SAVE, OP_MOVE, OP_SEND, OP_SET_FLAG, OP_SET_PIN,
     OP_SET_READ, op_backoff_ms,
@@ -292,6 +345,17 @@ impl Store {
             .collect())
     }
 
+    pub fn message_id_by_server_id(&self, server_item_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM messages WHERE server_item_id = ?1",
+                [server_item_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn message(&self, id: i64) -> Result<Option<MessageRow>> {
         Ok(self
             .conn()
@@ -433,6 +497,57 @@ impl Store {
         Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
     }
 
+    /// 검색 상태 필터만으로 메일 ID를 최신순으로 뽑는다(텍스트 검색어 없이 상태·기간 조건만 있을 때).
+    pub fn filtered_message_ids(
+        &self,
+        folder_id: Option<i64>,
+        date_from: Option<i64>,
+        date_to: Option<i64>,
+        f: &MessageFilter,
+    ) -> Result<Vec<i64>> {
+        let mut sql = String::from("SELECT id FROM messages WHERE 1=1");
+        let mut args: Vec<i64> = Vec::new();
+        if let Some(fid) = folder_id {
+            sql.push_str(" AND folder_id = ?");
+            args.push(fid);
+        }
+        if let Some(from) = date_from {
+            sql.push_str(" AND date_received >= ?");
+            args.push(from);
+        }
+        if let Some(to) = date_to {
+            sql.push_str(" AND date_received < ?");
+            args.push(to);
+        }
+        push_filter_sql(&mut sql, &mut args, f);
+        sql.push_str(" ORDER BY date_received DESC, id DESC");
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 주어진 메일 ID 목록 중 상태 필터 조건에 맞는 것만 원래 순서대로 남긴다.
+    pub fn filter_ids(&self, ids: &[i64], f: &MessageFilter) -> Result<Vec<i64>> {
+        if ids.is_empty() || f.is_empty() {
+            return Ok(ids.to_vec());
+        }
+        let conn = self.conn();
+        let mut keep: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut sql = format!("SELECT id FROM messages WHERE id IN ({placeholders})");
+            let mut args: Vec<i64> = chunk.to_vec();
+            push_filter_sql(&mut sql, &mut args, f);
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
+            for r in rows {
+                keep.insert(r?);
+            }
+        }
+        Ok(ids.iter().copied().filter(|id| keep.contains(id)).collect())
+    }
+
     /// 이 보낸 사람의 외부 이미지를 늘 보여 주는가(계획서 9.2). 보낸 사람 주소, 또는 그 도메인(하위 도메인 포함)을
     /// 허용했으면 true.
     pub fn remote_images_allowed(&self, sender: &str) -> Result<bool> {
@@ -524,21 +639,29 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, folder_id, date_received, eml_hash, subject, from_name, from_addr, to_list, cc_list \
              FROM messages WHERE indexed = 0 \
+               AND folder_id NOT IN (SELECT id FROM folders WHERE name IN (?2, ?3) AND parent_id IS NULL) \
              ORDER BY date_received DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
-            Ok(IndexTodo {
-                message_id: r.get(0)?,
-                folder_id: r.get(1)?,
-                date_received: r.get(2)?,
-                eml_hash: r.get(3)?,
-                subject: r.get(4)?,
-                from_name: r.get(5)?,
-                from_addr: r.get(6)?,
-                to_list: r.get(7)?,
-                cc_list: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                TEMPBOX_FOLDER,
+                NOTES_FOLDER
+            ],
+            |r| {
+                Ok(IndexTodo {
+                    message_id: r.get(0)?,
+                    folder_id: r.get(1)?,
+                    date_received: r.get(2)?,
+                    eml_hash: r.get(3)?,
+                    subject: r.get(4)?,
+                    from_name: r.get(5)?,
+                    from_addr: r.get(6)?,
+                    to_list: r.get(7)?,
+                    cc_list: r.get(8)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -609,15 +732,23 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, server_item_id, date_received FROM messages \
              WHERE eml_hash IS NULL AND server_item_id IS NOT NULL \
+               AND folder_id NOT IN (SELECT id FROM folders WHERE name IN (?2, ?3) AND parent_id IS NULL) \
              ORDER BY date_received DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
-            Ok(EmlTodo {
-                message_id: r.get(0)?,
-                server_item_id: r.get(1)?,
-                date_received: r.get(2)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                TEMPBOX_FOLDER,
+                NOTES_FOLDER
+            ],
+            |r| {
+                Ok(EmlTodo {
+                    message_id: r.get(0)?,
+                    server_item_id: r.get(1)?,
+                    date_received: r.get(2)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
