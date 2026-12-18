@@ -73,6 +73,10 @@
         {#if bn.pending > 0}<button class="act pending" onclick={onactivity} title="작업 현황">반영 대기 {bn.pending}건</button>{/if}
         {#if bn.lastError}<span class="err" title={bn.lastError}>⚠ {bn.lastError}</span>{/if}
       </span>
+    {:else if bn.lastError}
+      <span class="bn bn-err" data-domino title={bn.lastError}>
+        <span class="dot warn"></span>⚠ {bn.lastError}
+      </span>
     {/if}
   </span>
   <span class="info">{info}</span>
@@ -157,6 +161,11 @@
     align-items: center;
     gap: 4px;
     margin-left: 4px;
+  }
+
+  .bn-err {
+    color: #c50f1f;
+    font-weight: 600;
   }
 
   .err {

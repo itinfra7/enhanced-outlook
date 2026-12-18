@@ -1,8 +1,8 @@
-//! 메모장(1.5.0): 네이버 메모장 스타일 순수 텍스트 메모.
+//! 메모장(1.5.0+): 네이버 메모장 스타일 순수 텍스트 메모.
 //!
-//! - 로컬 SQLite(`notes` 테이블)에 즉시 저장해 오프라인에서도 열람·검색·편집 가능.
-//! - Exchange 서버 최상위 `메모장` 폴더에 항목으로 저장해 어느 PC에서 로그인해도 동기화.
-//! - 제목 메타데이터: `[EO-NOTE v1] id=<8hex> pin=<0|1> color=<색상> <제목>`
+//! - 서버(`메모장 - EO` 폴더)의 제목·본문과 로컬 SQLite(`notes` 테이블)의 제목·본문을 모두 AES-256-GCM으로 암호화한다.
+//! - 키는 로그인 계정 이메일 기반(`<email>-EO`) SHA-256 32바이트.
+//! - 서버 제목(v2): `[EO-NOTE v2] id=<8hex> pin=<0|1> color=<색상> enc=<ENC1:...>` (기존 v1 평문 하위 호환).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,11 +16,13 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::applog;
 use crate::commands::now_ms;
+use crate::crypto;
 use crate::state::AppState;
 
 type CmdResult<T> = Result<T, String>;
 
-const SUBJECT_PREFIX: &str = "[EO-NOTE v1] ";
+const SUBJECT_PREFIX_V1: &str = "[EO-NOTE v1] ";
+const SUBJECT_PREFIX_V2: &str = "[EO-NOTE v2] ";
 static SYNCING: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,20 +56,41 @@ pub struct NoteMeta {
     pub title: String,
 }
 
-pub fn format_subject(id: &str, pinned: bool, color: &str, title: &str) -> String {
+pub fn format_subject_encrypted(
+    id: &str,
+    pinned: bool,
+    color: &str,
+    title: &str,
+    key: &[u8; 32],
+) -> Result<String, String> {
     let pin = i32::from(pinned);
     let color = normalize_color(color);
-    let clean = title.replace(['\r', '\n'], " ");
-    let clean = clean.trim();
-    if clean.is_empty() {
-        format!("{SUBJECT_PREFIX}id={id} pin={pin} color={color}")
-    } else {
-        format!("{SUBJECT_PREFIX}id={id} pin={pin} color={color} {clean}")
-    }
+    let enc = crypto::encrypt_str(key, title.trim())?;
+    Ok(format!(
+        "{SUBJECT_PREFIX_V2}id={id} pin={pin} color={color} enc={enc}"
+    ))
 }
 
-pub fn parse_subject(s: &str) -> Option<NoteMeta> {
-    let rest = s.trim().strip_prefix(SUBJECT_PREFIX)?;
+pub fn parse_subject_with_key(s: &str, key: &[u8; 32]) -> Option<NoteMeta> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix(SUBJECT_PREFIX_V2) {
+        let mut parts = rest.splitn(4, ' ');
+        let t_id = parts.next()?.strip_prefix("id=")?;
+        let t_pin = parts.next()?.strip_prefix("pin=")?;
+        let t_color = parts.next()?.strip_prefix("color=")?;
+        let t_enc = parts.next()?.strip_prefix("enc=")?;
+        if t_id.is_empty() {
+            return None;
+        }
+        let title = crypto::decrypt_str(key, t_enc).ok()?;
+        return Some(NoteMeta {
+            id: t_id.to_owned(),
+            pinned: t_pin == "1",
+            color: normalize_color(t_color).to_owned(),
+            title,
+        });
+    }
+    let rest = trimmed.strip_prefix(SUBJECT_PREFIX_V1)?;
     let mut parts = rest.splitn(4, ' ');
     let t_id = parts.next()?.strip_prefix("id=")?;
     let t_pin = parts.next()?.strip_prefix("pin=")?;
@@ -97,18 +120,20 @@ pub struct NoteView {
     pub dirty: bool,
 }
 
-impl From<NoteRow> for NoteView {
-    fn from(r: NoteRow) -> Self {
-        Self {
-            id: r.id,
-            title: r.title,
-            body: r.body,
-            color: r.color,
-            pinned: r.pinned,
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-            dirty: r.dirty,
-        }
+fn decrypt_view(key: Option<&[u8; 32]>, r: NoteRow) -> NoteView {
+    let dec = |s: String| match key {
+        Some(k) => crypto::decrypt_str(k, &s).unwrap_or(s),
+        None => s,
+    };
+    NoteView {
+        id: r.id,
+        title: dec(r.title),
+        body: dec(r.body),
+        color: r.color,
+        pinned: r.pinned,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        dirty: r.dirty,
     }
 }
 
@@ -161,37 +186,47 @@ fn extract_text_body(raw: &[u8]) -> String {
     String::new()
 }
 
-/// 로컬 메모 목록(오프라인 즉시 응답).
+/// 로컬 메모 목록(오프라인 즉시 응답, 메모리에서 복호화).
 #[tauri::command]
 pub async fn notes_list(app: AppHandle) -> CmdResult<Vec<NoteView>> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = handle.state::<AppState>();
+        let key = crypto::account_key(&st).ok();
         let rows = st.store.notes_list().map_err(err)?;
-        Ok(rows.into_iter().map(NoteView::from).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| decrypt_view(key.as_ref(), r))
+            .collect())
     })
     .await
     .map_err(err)?
 }
 
-/// 새 메모 생성.
+/// 새 메모 생성(로컬 DB에도 암호화 저장).
 #[tauri::command]
 pub async fn note_create(app: AppHandle, color: Option<String>) -> CmdResult<NoteView> {
     let color = normalize_color(color.as_deref().unwrap_or("yellow")).to_owned();
     let id = new_note_id();
     let handle = app.clone();
-    let row = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let st = handle.state::<AppState>();
-        st.store
-            .note_save_local(&id, "", "", &color, false, now_ms())
-            .map_err(err)
+        let key = crypto::account_key(&st).ok();
+        let (et, eb) = match &key {
+            Some(k) => (crypto::encrypt_str(k, "")?, crypto::encrypt_str(k, "")?),
+            None => (String::new(), String::new()),
+        };
+        let row = st
+            .store
+            .note_save_local(&id, &et, &eb, &color, false, now_ms())
+            .map_err(err)?;
+        Ok(decrypt_view(key.as_ref(), row))
     })
     .await
-    .map_err(err)??;
-    Ok(NoteView::from(row))
+    .map_err(err)?
 }
 
-/// 메모 저장(로컬 즉시 반영 + 온라인이면 백그라운드 서버 동기화).
+/// 메모 저장(로컬 DB 암호화 즉시 반영 + 온라인이면 백그라운드 서버 암호화 동기화).
 #[tauri::command]
 pub async fn note_save(
     app: AppHandle,
@@ -204,11 +239,21 @@ pub async fn note_save(
 ) -> CmdResult<NoteView> {
     let color = normalize_color(&color).to_owned();
     let handle = app.clone();
-    let row = tauri::async_runtime::spawn_blocking(move || {
+    let view = tauri::async_runtime::spawn_blocking(move || {
         let st = handle.state::<AppState>();
-        st.store
-            .note_save_local(&id, &title, &body, &color, pinned, now_ms())
-            .map_err(err)
+        let key = crypto::account_key(&st).ok();
+        let (et, eb) = match &key {
+            Some(k) => (
+                crypto::encrypt_str(k, &title)?,
+                crypto::encrypt_str(k, &body)?,
+            ),
+            None => (title, body),
+        };
+        let row = st
+            .store
+            .note_save_local(&id, &et, &eb, &color, pinned, now_ms())
+            .map_err(err)?;
+        Ok::<_, String>(decrypt_view(key.as_ref(), row))
     })
     .await
     .map_err(err)??;
@@ -218,7 +263,7 @@ pub async fn note_save(
             let _ = sync_once(&app_bg).await;
         });
     }
-    Ok(NoteView::from(row))
+    Ok(view)
 }
 
 /// 메모 완전 삭제(로컬 즉시 삭제 + 온라인이면 서버에서도 즉시 HardDelete).
@@ -259,7 +304,7 @@ pub async fn note_delete(app: AppHandle, id: String) -> CmdResult<()> {
     Ok(())
 }
 
-/// 서버 `메모장` 폴더와 양방향 동기화.
+/// 서버 `메모장 - EO` 폴더와 양방향 동기화.
 #[tauri::command]
 pub async fn notes_sync(app: AppHandle) -> CmdResult<Vec<NoteView>> {
     sync_once(&app).await?;
@@ -278,6 +323,7 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
     if !st.client().is_logged_in() {
         return Ok(());
     }
+    let key = crypto::account_key(&st)?;
     if SYNCING.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
@@ -291,7 +337,7 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
     let fref = FolderRef::Id(folder_sid.clone());
     let mut changed = false;
 
-    // 1) Push: 삭제 대기 + 수정/생성 대기
+    // 1) Push: 삭제 대기 + 수정/생성 대기(서버에 AES-256-GCM 암호화 업로드)
     for n in &local_all {
         if n.deleted {
             if let Some(sid) = &n.server_item_id {
@@ -314,18 +360,21 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
         if !n.dirty {
             continue;
         }
-        let subj = format_subject(&n.id, n.pinned, &n.color, &n.title);
+        let plain_title = crypto::decrypt_str(&key, &n.title).unwrap_or_else(|_| n.title.clone());
+        let plain_body = crypto::decrypt_str(&key, &n.body).unwrap_or_else(|_| n.body.clone());
+        let subj = format_subject_encrypted(&n.id, n.pinned, &n.color, &plain_title, &key)?;
+        let enc_body = crypto::encrypt_str(&key, &plain_body)?;
         let saved_id = match &n.server_item_id {
             Some(sid) => {
                 let item = ItemId {
                     id: sid.clone(),
                     change_key: n.change_key.clone(),
                 };
-                match st.client().update_note_item(&item, &subj, &n.body).await {
+                match st.client().update_note_item(&item, &subj, &enc_body).await {
                     Ok(updated) => updated.unwrap_or(item),
                     Err(eo_owa::Error::Response { code, .. }) if code == "ErrorItemNotFound" => st
                         .client()
-                        .create_draft_in_folder(&fref, &subj, &n.body)
+                        .create_draft_in_folder(&fref, &subj, &enc_body)
                         .await
                         .map_err(err)?,
                     Err(e) => return Err(err(e)),
@@ -333,7 +382,7 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
             }
             None => st
                 .client()
-                .create_draft_in_folder(&fref, &subj, &n.body)
+                .create_draft_in_folder(&fref, &subj, &enc_body)
                 .await
                 .map_err(err)?,
         };
@@ -348,7 +397,7 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
         changed = true;
     }
 
-    // 2) Pull: 서버 '메모장' 폴더 목록 조회
+    // 2) Pull: 서버 '메모장 - EO' 폴더 목록 조회
     let local_after: HashMap<String, NoteRow> = st
         .store
         .notes_all()
@@ -374,7 +423,7 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
             let Some(subj) = item.subject.as_deref() else {
                 continue;
             };
-            let Some(meta) = parse_subject(subj) else {
+            let Some(meta) = parse_subject_with_key(subj, &key) else {
                 continue;
             };
             let date_ms = item
@@ -387,9 +436,11 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
                 None => true,
                 Some(loc) if loc.dirty || loc.deleted => false,
                 Some(loc) => {
+                    let loc_title =
+                        crypto::decrypt_str(&key, &loc.title).unwrap_or_else(|_| loc.title.clone());
                     loc.server_item_id.as_deref() != Some(item_id.id.as_str())
                         || loc.change_key != item_id.change_key
-                        || loc.title != meta.title
+                        || loc_title != meta.title
                         || loc.color != meta.color
                         || loc.pinned != meta.pinned
                 }
@@ -404,7 +455,7 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
         offset += count as u32;
     }
 
-    // 변경되거나 새 메모만 본문(EML) 배치 수신
+    // 변경되거나 새 메모만 본문(EML) 배치 수신 → 로컬 DB에도 암호화 저장
     for chunk in to_fetch.chunks(20) {
         let ids: Vec<ItemId> = chunk.iter().map(|(id, _, _)| id.clone()).collect();
         let results = st.client().get_mime(&ids).await.map_err(err)?;
@@ -412,14 +463,17 @@ async fn sync_once(app: &AppHandle) -> CmdResult<()> {
             let Ok(raw) = res else {
                 continue;
             };
-            let body = extract_text_body(&raw);
+            let raw_body = extract_text_body(&raw);
+            let plain_body = crypto::decrypt_str(&key, raw_body.trim()).unwrap_or(raw_body);
+            let enc_title = crypto::encrypt_str(&key, &meta.title)?;
+            let enc_body = crypto::encrypt_str(&key, &plain_body)?;
             st.store
                 .note_apply_server(
                     &meta.id,
                     &item_id.id,
                     item_id.change_key.as_deref(),
-                    &meta.title,
-                    &body,
+                    &enc_title,
+                    &enc_body,
                     &meta.color,
                     meta.pinned,
                     *date_ms,
@@ -453,16 +507,23 @@ mod tests {
 
     #[test]
     fn note_subject_round_trip() {
-        let s = format_subject("a1b2c3d4", true, "blue", "오늘 할 일 목록");
-        let p = parse_subject(&s).unwrap();
+        let key = crypto::key_from_password("test@skbroadband.com-EO");
+        let s =
+            format_subject_encrypted("a1b2c3d4", true, "blue", "오늘 할 일 목록", &key).unwrap();
+        assert!(
+            !s.contains("오늘"),
+            "서버 제목에 메모 제목 평문이 노출되면 안 됨"
+        );
+        let p = parse_subject_with_key(&s, &key).unwrap();
         assert_eq!(p.id, "a1b2c3d4");
         assert!(p.pinned);
         assert_eq!(p.color, "blue");
         assert_eq!(p.title, "오늘 할 일 목록");
 
-        let empty = format_subject("12345678", false, "unknown", "   ");
-        let p2 = parse_subject(&empty).unwrap();
-        assert_eq!(p2.color, "yellow");
-        assert_eq!(p2.title, "");
+        // 기존 v1 평문 하위 호환
+        let v1 = "[EO-NOTE v1] id=12345678 pin=0 color=green 기존 제목";
+        let p2 = parse_subject_with_key(v1, &key).unwrap();
+        assert_eq!(p2.color, "green");
+        assert_eq!(p2.title, "기존 제목");
     }
 }

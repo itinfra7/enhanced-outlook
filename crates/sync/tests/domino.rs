@@ -1,7 +1,7 @@
 //! 가짜 HCL Domino 서버로 계정 연동 전체 흐름을 확인한다(0.5.0).
 //! - 로그인 → 시작 페이지에서 웹메일 서버·메일 파일 → 목록 → 메일 열기 → 조각·첨부 → EML.
 //! - 'new'였던 메일만 연 직후 안읽음 표시로 되돌리고, 앱 안에서도 안읽음으로 둔다.
-//! - 목록 중간에 세션이 끝나면(로그인 화면) 다시 로그인해 이어 간다.
+//! - 세션 만료·인증 실패 시 자동 재로그인하지 않고 즉시 중단한다(계정 잠김 방지).
 //! - 허용 목록 밖의 요청은 하나도 가지 않는다. 다시 확인하면 이미 가져온 메일은 열지 않는다.
 
 use std::sync::atomic::AtomicBool;
@@ -87,8 +87,8 @@ async fn server() -> MockServer {
                     "ckUserInfo=MailFile%3Dmail9/t.nsf%26mq1%3D300%26mq2%3D240; Path=/",
                 ),
         )
-        .expect(2)
-        .named("로그인(처음 + 세션 만료 뒤 한 번)")
+        .expect(1)
+        .named("로그인(자동 재로그인 없음)")
         .mount(&s)
         .await;
     get(
@@ -111,14 +111,6 @@ async fn server() -> MockServer {
         ])),
     )
     .await;
-    // 보낸 메일 목록을 처음 볼 때 세션이 끝나 있다.
-    Mock::given(method("GET"))
-        .and(path(format!("{DB}/XML_Sent")))
-        .respond_with(html(LOGIN_PAGE.to_owned()))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(&s)
-        .await;
     for v in [
         "XML_Sent",
         "XML_POP3",
@@ -252,8 +244,8 @@ async fn changed_password_is_tried_once_and_then_never_again() {
         .and(path("/names.nsf"))
         .respond_with(ResponseTemplate::new(403))
         .with_priority(2)
-        .expect(1)
-        .named("비밀번호를 바꾼 뒤 자동 재로그인(한 번만)")
+        .expect(0)
+        .named("세션 만료 시 자동 재로그인 금지(계정 잠금 방지)")
         .mount(&s)
         .await;
     get(

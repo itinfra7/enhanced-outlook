@@ -344,27 +344,12 @@ impl Domino {
         read(&self.session).clone().ok_or(Error::LoginRequired)
     }
 
-    /// 세션이 끝났으면 메모리의 아이디·비밀번호로 한 번 다시 로그인. 실패하면(비밀번호를 바꾼 경우 등) 다시
-    /// 시도하지 않는다: 잊고 [`Error::LoginRequired`](화면이 로그인 창을 띄운다). 로그인을 연속으로 여러 번 틀리면
-    /// 계정이 잠기는 서버라서(사용자 알림 2026-10-26) 자동으로 틀리는 것은 한 번까지다. 서버에 닿지 못한 연결 실패·
-    /// 서버 오류만 아이디·비밀번호를 두고 다음 확인 때 다시 본다.
-    async fn relogin(&self, seen: u64) -> Result<()> {
+    /// 세션이 끝나거나 인증이 거부되면 자동 재로그인을 시도하지 않는다(5회 이상 연속 실패 시 계정 잠김 방지).
+    /// 즉시 세션·자격증명을 지우고 [`Error::LoginRequired`]를 돌려준다.
+    async fn relogin(&self, _seen: u64) -> Result<()> {
         let _guard = self.login_lock.lock().await;
-        if read(&self.session).as_ref().map(|s| s.generation) != Some(seen) {
-            return Ok(());
-        }
-        let creds = lock(&self.creds).clone().ok_or(Error::LoginRequired)?;
-        match self.open_session(&creds).await {
-            Ok((s, _)) => {
-                *write(&self.session) = Some(Arc::new(s));
-                Ok(())
-            }
-            Err(e) if crate::transient_login_error(&e) => Err(e),
-            Err(_) => {
-                self.forget();
-                Err(Error::LoginRequired)
-            }
-        }
+        self.forget();
+        Err(Error::LoginRequired)
     }
 
     /// 메일 파일 안의 경로로 GET(허용 목록 확인, 세션이 끝났으면 다시 로그인해 한 번 더).

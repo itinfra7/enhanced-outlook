@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 use eo_owa::{DeleteType, FileAttachment, FolderRef, ItemId};
 use eo_store::TEMPBOX_FOLDER;
 use mail_parser::MessageParser;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::applog;
 use crate::commands::now_ms;
+use crate::crypto;
 use crate::files;
 use crate::state::{AppState, lock};
 
@@ -35,7 +36,8 @@ pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_PART_BYTES: u64 = 18 * 1024 * 1024;
 const DEFAULT_MAX_MSG_BYTES: u64 = 30 * 1024 * 1024;
-const SUBJECT_PREFIX: &str = "[EO-TEMP v1] ";
+const SUBJECT_PREFIX_V1: &str = "[EO-TEMP v1] ";
+const SUBJECT_PREFIX_V2: &str = "[EO-TEMP v2] ";
 const EXPIRE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -67,17 +69,75 @@ pub struct PartMeta {
     pub name: String,
 }
 
-pub fn format_subject(m: &PartMeta) -> String {
-    let kind = if m.is_dir { "dir" } else { "file" };
-    let clean_name = m.name.replace(['\r', '\n'], " ");
-    format!(
-        "{SUBJECT_PREFIX}id={} part={}/{} kind={kind} orig={} comp={} sha={} name={clean_name}",
-        m.id, m.part, m.total, m.orig_size, m.comp_size, m.sha
-    )
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncMetaPayload {
+    is_dir: bool,
+    orig: u64,
+    comp: u64,
+    sha: String,
+    name: String,
 }
 
-pub fn parse_subject(s: &str) -> Option<PartMeta> {
-    let rest = s.trim().strip_prefix(SUBJECT_PREFIX)?;
+/// 서버 제목(v2): 원본 파일명·크기·종류를 모두 AES-256-GCM으로 암호화한다.
+pub fn format_subject_encrypted(m: &PartMeta, key: &[u8; 32]) -> Result<String, String> {
+    let payload = EncMetaPayload {
+        is_dir: m.is_dir,
+        orig: m.orig_size,
+        comp: m.comp_size,
+        sha: m.sha.clone(),
+        name: m.name.clone(),
+    };
+    let json = serde_json::to_string(&payload).map_err(err)?;
+    let enc = crypto::encrypt_str(key, &json)?;
+    Ok(format!(
+        "{SUBJECT_PREFIX_V2}id={} part={}/{} enc={enc}",
+        m.id, m.part, m.total
+    ))
+}
+
+pub fn parse_subject_with_key(s: &str, key: Option<&[u8; 32]>) -> Option<PartMeta> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix(SUBJECT_PREFIX_V2) {
+        let key = key?;
+        let mut id = None;
+        let mut part = None;
+        let mut total = None;
+        let mut enc = None;
+        for tok in rest.split_whitespace() {
+            let (k, v) = tok.split_once('=')?;
+            match k {
+                "id" => id = Some(v.to_owned()),
+                "part" => {
+                    let (p, t) = v.split_once('/')?;
+                    part = p.parse::<usize>().ok();
+                    total = t.parse::<usize>().ok();
+                }
+                "enc" => enc = Some(v),
+                _ => {}
+            }
+        }
+        let (id, part, total, enc) = (id?, part?, total?, enc?);
+        if id.is_empty() || part == 0 || total == 0 || part > total {
+            return None;
+        }
+        let json = crypto::decrypt_str(key, enc).ok()?;
+        let p: EncMetaPayload = serde_json::from_str(&json).ok()?;
+        return Some(PartMeta {
+            id,
+            part,
+            total,
+            is_dir: p.is_dir,
+            orig_size: p.orig,
+            comp_size: p.comp,
+            sha: p.sha,
+            name: p.name,
+        });
+    }
+    parse_subject_v1(trimmed)
+}
+
+pub fn parse_subject_v1(s: &str) -> Option<PartMeta> {
+    let rest = s.trim().strip_prefix(SUBJECT_PREFIX_V1)?;
     let (head, name) = rest.split_once(" name=")?;
     let mut id = None;
     let mut part = None;
@@ -224,6 +284,7 @@ async fn server_folder_id(st: &AppState, create: bool) -> CmdResult<Option<Strin
 
 /// 서버 `임시 파일함` 폴더의 모든 파트 항목 조회.
 async fn fetch_server_parts(st: &AppState, folder_sid: &str) -> CmdResult<Vec<ServerPart>> {
+    let key = crypto::account_key(st).ok();
     let mut out = Vec::new();
     let mut offset = 0_u32;
     let fref = FolderRef::Id(folder_sid.to_owned());
@@ -241,7 +302,7 @@ async fn fetch_server_parts(st: &AppState, folder_sid: &str) -> CmdResult<Vec<Se
             let Some(subj) = item.subject.as_deref() else {
                 continue;
             };
-            let Some(meta) = parse_subject(subj) else {
+            let Some(meta) = parse_subject_with_key(subj, key.as_ref()) else {
                 continue;
             };
             let date_ms = item
@@ -444,6 +505,8 @@ pub async fn tempbox_upload(app: AppHandle, paths: Vec<String>) -> CmdResult<Tem
     }
     let _busy = BusyGuard;
 
+    let pw = crypto::account_password(&st)?;
+    let key = crypto::key_from_password(&pw);
     let Some(folder_sid) = server_folder_id(&st, true).await? else {
         return Err("서버에 임시 파일함 폴더를 만들지 못했습니다".into());
     };
@@ -470,13 +533,18 @@ pub async fn tempbox_upload(app: AppHandle, paths: Vec<String>) -> CmdResult<Tem
         let _cleanup = TempDirGuard(work_dir.clone());
         let archive_path = work_dir.join("archive.7z");
 
-        emit_progress(&app, "upload", &name, "7z 압축 중…", 0, 1);
+        emit_progress(&app, "upload", &name, "7z 암호화 압축 중…", 0, 1);
         let src_clone = src.clone();
         let arch_clone = archive_path.clone();
+        let pw_clone = pw.clone();
         let (orig_size, comp_size, sha) = tauri::async_runtime::spawn_blocking(move || {
             let orig = path_size(&src_clone)?;
-            sevenz_rust2::compress_to_path(&src_clone, &arch_clone)
-                .map_err(|e| std::io::Error::other(format!("7z 압축 실패: {e}")))?;
+            sevenz_rust2::compress_to_path_encrypted(
+                &src_clone,
+                &arch_clone,
+                sevenz_rust2::Password::from(pw_clone.as_str()),
+            )
+            .map_err(|e| std::io::Error::other(format!("7z 암호화 압축 실패: {e}")))?;
             let comp = fs::metadata(&arch_clone)?.len();
             let sha = sha256_file_short(&arch_clone)?;
             Ok::<_, std::io::Error>((orig, comp, sha))
@@ -494,7 +562,6 @@ pub async fn tempbox_upload(app: AppHandle, paths: Vec<String>) -> CmdResult<Tem
         }
 
         let total_parts = ((comp_size.max(1) - 1) / p_limit + 1) as usize;
-        let safe_base = files::safe_file_name(&name);
         let fref = FolderRef::Id(folder_sid.clone());
         let mut created_ids: Vec<ItemId> = Vec::new();
 
@@ -525,9 +592,9 @@ pub async fn tempbox_upload(app: AppHandle, paths: Vec<String>) -> CmdResult<Tem
                     sha: sha.clone(),
                     name: name.clone(),
                 };
-                let subj = format_subject(&meta);
+                let subj = format_subject_encrypted(&meta, &key)?;
                 let body = format!(
-                    "Enhanced Outlook 임시 파일함 자동 보관 항목입니다.\n원본: {name}\n파트: {part_idx}/{total_parts}\n7일 후 자동 삭제됩니다."
+                    "Enhanced Outlook 임시 파일함 암호화 보관 항목입니다.\n파트: {part_idx}/{total_parts}\n7일 후 자동 삭제됩니다."
                 );
                 let item = st
                     .client()
@@ -535,10 +602,11 @@ pub async fn tempbox_upload(app: AppHandle, paths: Vec<String>) -> CmdResult<Tem
                     .await
                     .map_err(err)?;
                 created_ids.push(item.clone());
+                // 서버 첨부 파일명에서도 원본 파일명을 노출하지 않는다.
                 let att_name = if total_parts == 1 {
-                    format!("{safe_base}.7z")
+                    format!("eo-{bundle_id}.7z")
                 } else {
-                    format!("{safe_base}.7z.{part_idx:03}")
+                    format!("eo-{bundle_id}.7z.{part_idx:03}")
                 };
                 let att = FileAttachment {
                     name: att_name,
@@ -701,10 +769,11 @@ pub async fn tempbox_download(app: AppHandle, id: String) -> CmdResult<Option<St
         &app,
         "download",
         &meta.name,
-        "압축 해제 중…",
+        "암호 해제 및 압축 해제 중…",
         meta.total,
         meta.total,
     );
+    let pw = crypto::account_password(&st)?;
     let arch_clone = archive_path.clone();
     let ext_clone = extract_dir.clone();
     let expected_sha = meta.sha.clone();
@@ -717,8 +786,17 @@ pub async fn tempbox_download(app: AppHandle, id: String) -> CmdResult<Option<St
                 "압축 파일 무결성 검증 실패 (기대 {expected_sha}, 실제 {actual_sha})"
             )));
         }
-        sevenz_rust2::decompress_file(&arch_clone, &ext_clone)
-            .map_err(|e| std::io::Error::other(format!("7z 압축 해제 실패: {e}")))?;
+        // AES-256 암호화 7z 해제(기존 비암호화 v1 파일 하위 호환 폴백).
+        if let Err(enc_err) = sevenz_rust2::decompress_file_with_password(
+            &arch_clone,
+            &ext_clone,
+            sevenz_rust2::Password::from(pw.as_str()),
+        ) {
+            let _ = fs::remove_dir_all(&ext_clone);
+            fs::create_dir_all(&ext_clone)?;
+            sevenz_rust2::decompress_file(&arch_clone, &ext_clone)
+                .map_err(|_| std::io::Error::other(format!("7z 압축 해제 실패: {enc_err}")))?;
+        }
         if is_dir {
             let final_dir = dest_clone.join(&orig_name);
             copy_dir_all(&ext_clone, &final_dir)?;
@@ -839,6 +917,7 @@ mod tests {
 
     #[test]
     fn subject_round_trip() {
+        let key = crypto::key_from_password("test@skbroadband.com-EO");
         let m = PartMeta {
             id: "a1b2c3d4".into(),
             part: 2,
@@ -849,39 +928,92 @@ mod tests {
             sha: "0123456789abcdef".into(),
             name: "2026 프로젝트 보고서 폴더".into(),
         };
-        let s = format_subject(&m);
-        assert_eq!(parse_subject(&s), Some(m));
-        assert!(parse_subject("일반 메일 제목").is_none());
+        let s = format_subject_encrypted(&m, &key).unwrap();
+        assert!(
+            !s.contains("프로젝트"),
+            "서버 제목에 원본 파일명이 노출되면 안 됨"
+        );
+        assert_eq!(parse_subject_with_key(&s, Some(&key)), Some(m));
+        assert!(parse_subject_with_key("일반 메일 제목", Some(&key)).is_none());
+
+        // 기존 v1 평문 제목 하위 호환
+        let v1 = "[EO-TEMP v1] id=deadbeef part=1/1 kind=file orig=100 comp=50 sha=0123456789abcdef name=기존 파일.pdf";
+        let p_v1 = parse_subject_with_key(v1, Some(&key)).unwrap();
+        assert_eq!(p_v1.id, "deadbeef");
+        assert!(!p_v1.is_dir);
+        assert_eq!(p_v1.name, "기존 파일.pdf");
     }
 
     #[test]
     fn sevenz_file_and_dir_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        // 1) 단일 파일 압축/해제
+        let pw = "test@skbroadband.com-EO";
+        // 1) 단일 파일 암호화 압축/해제
         let f = dir.path().join("hello.txt");
         fs::write(&f, b"enhanced outlook tempbox test content").unwrap();
         let arch = dir.path().join("f.7z");
-        sevenz_rust2::compress_to_path(&f, &arch).unwrap();
+        sevenz_rust2::compress_to_path_encrypted(&f, &arch, sevenz_rust2::Password::from(pw))
+            .unwrap();
+        let out_bad = dir.path().join("out_bad");
+        assert!(
+            sevenz_rust2::decompress_file_with_password(
+                &arch,
+                &out_bad,
+                sevenz_rust2::Password::from("wrong-pass"),
+            )
+            .is_err()
+        );
         let out_f = dir.path().join("out_f");
-        sevenz_rust2::decompress_file(&arch, &out_f).unwrap();
+        sevenz_rust2::decompress_file_with_password(
+            &arch,
+            &out_f,
+            sevenz_rust2::Password::from(pw),
+        )
+        .unwrap();
         assert_eq!(
             fs::read(out_f.join("hello.txt")).unwrap(),
             b"enhanced outlook tempbox test content"
         );
 
-        // 2) 폴더 압축/해제
+        // 2) 폴더 암호화 압축/해제
         let sub = dir.path().join("myfolder");
         fs::create_dir_all(sub.join("nested")).unwrap();
         fs::write(sub.join("a.txt"), b"AAA").unwrap();
         fs::write(sub.join("nested").join("b.txt"), b"BBB").unwrap();
         let arch_d = dir.path().join("d.7z");
-        sevenz_rust2::compress_to_path(&sub, &arch_d).unwrap();
+        sevenz_rust2::compress_to_path_encrypted(&sub, &arch_d, sevenz_rust2::Password::from(pw))
+            .unwrap();
         let out_d = dir.path().join("out_d");
-        sevenz_rust2::decompress_file(&arch_d, &out_d).unwrap();
+        sevenz_rust2::decompress_file_with_password(
+            &arch_d,
+            &out_d,
+            sevenz_rust2::Password::from(pw),
+        )
+        .unwrap();
         assert_eq!(fs::read(out_d.join("a.txt")).unwrap(), b"AAA");
         assert_eq!(
             fs::read(out_d.join("nested").join("b.txt")).unwrap(),
             b"BBB"
+        );
+
+        // 3) 기존 비암호화(평문 v1) 7z 압축 해제 하위 호환
+        let arch_plain = dir.path().join("plain.7z");
+        sevenz_rust2::compress_to_path(&f, &arch_plain).unwrap();
+        let out_plain = dir.path().join("out_plain");
+        if sevenz_rust2::decompress_file_with_password(
+            &arch_plain,
+            &out_plain,
+            sevenz_rust2::Password::from(pw),
+        )
+        .is_err()
+        {
+            let _ = fs::remove_dir_all(&out_plain);
+            fs::create_dir_all(&out_plain).unwrap();
+            sevenz_rust2::decompress_file(&arch_plain, &out_plain).unwrap();
+        }
+        assert_eq!(
+            fs::read(out_plain.join("hello.txt")).unwrap(),
+            b"enhanced outlook tempbox test content"
         );
     }
 }

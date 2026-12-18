@@ -51,10 +51,13 @@
   let folders = $state<FolderView[]>([]);
   let currentFolder = $state<number | null>(null);
   let mode = $state<'folder' | 'search' | 'archived' | 'meal' | 'notes' | 'tempbox'>('folder');
-  let mealHtml = $state('');
+  let mealSite = $state<'dongjak' | 'namsan'>('dongjak');
+  let mealCache = $state<Record<'dongjak' | 'namsan', { html: string; fetchedAt: number | null }>>({
+    dongjak: { html: '', fetchedAt: null },
+    namsan: { html: '', fetchedAt: null },
+  });
   let mealLoading = $state(false);
   let mealError = $state('');
-  let mealFetchedAt = $state<number | null>(null);
   let query = $state('');
   let scopeAll = $state(false);
   let searchInfo = $state('');
@@ -315,16 +318,17 @@
     if (ok) clearSelection();
   }
 
-  async function showMeal(refresh = false) {
+  async function showMeal(refresh = false, site: 'dongjak' | 'namsan' = mealSite) {
     mode = 'meal';
+    mealSite = site;
     if (mealLoading) return;
-    if (mealHtml && !refresh && !mealError) return;
+    const cached = mealCache[site];
+    if (cached.html && !refresh && !mealError) return;
     mealLoading = true;
     mealError = '';
     try {
-      const m = await api.dominoMeal();
-      mealHtml = m.html;
-      mealFetchedAt = m.fetchedAt;
+      const m = await api.dominoMeal(site);
+      mealCache[site] = { html: m.html, fetchedAt: m.fetchedAt };
     } catch (e) {
       mealError = errorText(e);
     } finally {
@@ -743,6 +747,20 @@
                   : `'${f.name}'의 메일 ${f.total}통을 지운 편지함으로 옮깁니다.`,
               label: '비우기',
               run: () => folderRun(() => api.folderEmpty(f.id), '폴더를 비웠습니다'),
+            }),
+        },
+        {
+          label: '폴더 비우기(로컬 포함)',
+          danger: true,
+          disabled: !status.loggedIn || f.total === 0,
+          run: () =>
+            (confirm = {
+              title: '폴더 비우기(로컬 포함)',
+              message: `'${f.name}'의 메일 ${f.total}통을 서버와 로컬에서 모두 영구 삭제합니다.`,
+              detail: '로컬 보관본과 원문까지 모두 지워지며 되돌릴 수 없습니다.',
+              label: '영구 비우기',
+              double: '서버와 로컬에서 영구 삭제됨을 확인했습니다.',
+              run: () => folderRun(() => api.folderEmptyAll(f.id), '폴더를 로컬 포함해 비웠습니다'),
             }),
         },
         {
@@ -1240,6 +1258,13 @@
         bnReason = '다시 로그인하세요.';
         bnLoginOpen = true;
       }),
+      listen<string>('domino-disabled', (e) => {
+        dominoEnabled = false;
+        bnLoginOpen = false;
+        if (mode === 'meal') mode = 'folder';
+        toast(e.payload);
+        scheduleFolders();
+      }),
       // 새 메일 알림을 눌렀다: 그 메일함(통합 편지함)에서 그 메일을 연다.
       listen<{ folderId: number; messageId: number | null }>('open-mail', (e) =>
         void openMail(e.payload.folderId, e.payload.messageId),
@@ -1331,13 +1356,30 @@
   {:else if mode === 'tempbox'}
     <TempBox online={status.loggedIn} onlogin={openOutlookLogin} ontoast={toast} />
   {:else if mode === 'meal'}
+    {@const curMeal = mealCache[mealSite]}
     <section class="pane meal-pane" aria-label="식단">
       <div class="meal-bar">
-        <span class="meal-title">🍽 식단 (동작)</span>
-        {#if mealFetchedAt}
-          <span class="meal-at">{new Date(mealFetchedAt).toLocaleTimeString('ko-KR')} 갱신</span>
+        <span class="meal-title">🍽 식단</span>
+        <div class="meal-tabs" role="tablist">
+          <button
+            role="tab"
+            class="meal-tab"
+            class:on={mealSite === 'dongjak'}
+            aria-selected={mealSite === 'dongjak'}
+            onclick={() => void showMeal(false, 'dongjak')}
+          >동작 식단</button>
+          <button
+            role="tab"
+            class="meal-tab"
+            class:on={mealSite === 'namsan'}
+            aria-selected={mealSite === 'namsan'}
+            onclick={() => void showMeal(false, 'namsan')}
+          >남산 식단</button>
+        </div>
+        {#if curMeal.fetchedAt}
+          <span class="meal-at">{new Date(curMeal.fetchedAt).toLocaleTimeString('ko-KR')} 갱신</span>
         {/if}
-        <button class="meal-btn" disabled={mealLoading} onclick={() => void showMeal(true)}>
+        <button class="meal-btn" disabled={mealLoading} onclick={() => void showMeal(true, mealSite)}>
           {mealLoading ? '불러오는 중…' : '새로고침'}
         </button>
       </div>
@@ -1348,21 +1390,34 @@
             <button class="btn primary" onclick={() => (bnLoginOpen = true)}>HCL Domino 로그인</button>
           {/if}
         </div>
-      {:else if mealLoading && !mealHtml}
+      {:else if mealLoading && !curMeal.html}
         <div class="meal-msg">식단을 불러오는 중…</div>
       {:else}
         <iframe
           class="meal-frame"
-          title="동작 식단표"
+          title={mealSite === 'namsan' ? '남산 식단표' : '동작 식단표'}
           sandbox="allow-same-origin"
           referrerpolicy="no-referrer"
-          srcdoc={mealHtml}
+          srcdoc={curMeal.html}
         ></iframe>
       {/if}
     </section>
   {:else}
   <section class="pane list" aria-label="메일 목록">
     <div class="actions" role="toolbar" aria-label="메일 조작">
+      <input
+        type="checkbox"
+        class="selall"
+        title={model.total > 0 && sel.size >= model.total ? '선택 해제' : '전체 선택 (Ctrl+A)'}
+        aria-label="전체 선택"
+        disabled={model.total === 0}
+        checked={model.total > 0 && sel.size >= model.total}
+        indeterminate={sel.size > 0 && sel.size < model.total}
+        onchange={() => {
+          if (model.total > 0 && sel.size >= model.total) clearSelection();
+          else void selectAll();
+        }}
+      />
       <button title="읽음으로 표시 (Ctrl+Q)" onclick={() => void markRead(true)}>읽음</button>
       <button title="안읽음으로 표시 (Ctrl+U)" onclick={() => void markRead(false)}>안읽음</button>
       <button title="플래그 (Insert)" onclick={toggleFlag}>⚑</button>
@@ -1812,6 +1867,30 @@
   .meal-title {
     font-weight: 600;
     font-size: 13.5px;
+  }
+
+  .meal-tabs {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .meal-tab {
+    height: 24px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .meal-tab.on {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
   }
 
   .meal-at {

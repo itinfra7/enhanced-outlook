@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.1"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.99"
 license = "AGPL-3.0-only"
@@ -61,8 +61,10 @@ unicode-normalization = "0.1"
 # preserve_order: WCF JSON 역직렬화기는 "__type"이 객체의 첫 키여야 한다
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-# 임시 파일함 7z 압축·해제(순수 Rust, 단일 exe 포터블 유지)
-sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util"] }
+# 메모장·임시 파일함 메타데이터 암호화(AES-256-GCM, 순수 Rust)
+aes-gcm = "0.10"
+# 임시 파일함 7z 압축·해제·AES-256 암호화(순수 Rust, 단일 exe 포터블 유지)
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "compress", "util"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time"] }

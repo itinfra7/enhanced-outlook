@@ -240,8 +240,9 @@ async fn build_with_label(st: &AppState, url: &str, label: &str) -> Result<Strin
     Ok(linked::assemble(&doc.body, &css, &images, label, &urls))
 }
 
-/// HCL Domino 식단(동작) 페이지 주소.
-pub const MEAL_URL: &str = "https://hintapp02.skbroadband.com/board/mealmenubbs.nsf/viWeekTableByCategory/%EB%8F%99%EC%9E%91?OpenDocument";
+/// HCL Domino 식단(동작·남산) 페이지 주소.
+pub const MEAL_DONGJAK_URL: &str = "https://hintapp02.skbroadband.com/board/mealmenubbs.nsf/viWeekTableByCategory/%EB%8F%99%EC%9E%91?OpenDocument";
+pub const MEAL_NAMSAN_URL: &str = "https://hintapp02.skbroadband.com/board/mealmenubbs.nsf/viWeekTableByCategory/%EB%B3%B8%EC%82%AC?OpenDocument";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -251,9 +252,9 @@ pub struct MealView {
     pub fetched_at: i64,
 }
 
-/// HCL Domino 식단 페이지를 세션 쿠키로 가져와 독립 HTML 문서로 돌려준다.
+/// HCL Domino 식단 페이지를 세션 쿠키로 가져와 독립 HTML 문서로 돌려준다(`site`: `dongjak`(기본) | `namsan`).
 #[tauri::command]
-pub async fn domino_meal(app: AppHandle) -> CmdResult<MealView> {
+pub async fn domino_meal(app: AppHandle, site: Option<String>) -> CmdResult<MealView> {
     let st = app.state::<AppState>();
     if !lock(&st.settings).domino.enabled {
         return Err("HCL Domino 연동이 꺼져 있습니다".into());
@@ -261,7 +262,11 @@ pub async fn domino_meal(app: AppHandle) -> CmdResult<MealView> {
     if !st.domino.is_logged_in() {
         return Err("HCL Domino에 로그인하면 식단을 볼 수 있습니다".into());
     }
-    let frag = build_with_label(&st, MEAL_URL, "").await?;
+    let url = match site.as_deref() {
+        Some("namsan") => MEAL_NAMSAN_URL,
+        _ => MEAL_DONGJAK_URL,
+    };
+    let frag = build_with_label(&st, url, "").await?;
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\
@@ -271,7 +276,7 @@ pub async fn domino_meal(app: AppHandle) -> CmdResult<MealView> {
     );
     Ok(MealView {
         html,
-        url: MEAL_URL.to_owned(),
+        url: url.to_owned(),
         fetched_at: crate::commands::now_ms(),
     })
 }

@@ -73,16 +73,22 @@ pub async fn domino_login(app: AppHandle, username: String, password: String) ->
     let info = match r {
         Ok(info) => info,
         Err(e) => {
-            update(&app, |b| {
-                b.connecting = false;
-                b.logged_in = false;
-            });
             return Err(match e {
                 eo_owa::Error::BadCredentials { .. } => {
-                    applog::warn("HCL Domino 로그인 실패: 아이디 또는 비밀번호 오류");
-                    "아이디 또는 비밀번호가 맞지 않습니다.".into()
+                    applog::warn(
+                        "HCL Domino 로그인 실패: 아이디 또는 비밀번호 오류 — 연동 자동 비활성화",
+                    );
+                    disable_on_auth_failure(
+                        &app,
+                        "HCL Domino 인증 실패: 계정 잠금 방지를 위해 연동이 비활성화되었습니다",
+                    );
+                    "아이디 또는 비밀번호가 맞지 않습니다. 계정 잠금 방지를 위해 HCL Domino 연동을 비활성화했습니다.".into()
                 }
                 other => {
+                    update(&app, |b| {
+                        b.connecting = false;
+                        b.logged_in = false;
+                    });
                     applog::warn(format!("HCL Domino 로그인 실패: {other}"));
                     format!("HCL Domino에 연결할 수 없습니다: {other}")
                 }
@@ -133,6 +139,35 @@ pub fn forget(app: &AppHandle) {
             ..DominoStatus::default()
         }
     });
+}
+
+/// HCL Domino 인증 실패·만료 시: 재시도하지 않고 설정에서 연동을 비활성화하며 하단 상태바에 빨갛게 표시한다.
+pub fn disable_on_auth_failure(app: &AppHandle, reason: &str) {
+    let st = app.state::<AppState>();
+    stop_runner(&st);
+    st.domino.forget();
+    *lock(&st.domino_inbox) = None;
+    let next_settings = {
+        let mut s = lock(&st.settings);
+        s.domino.enabled = false;
+        s.clone()
+    };
+    if let Err(e) = crate::settings::save_settings(&st.root, &next_settings) {
+        applog::warn(format!("HCL Domino 비활성화 설정 저장 실패: {e}"));
+    }
+    let pending = st.store.domino_pending_count().unwrap_or(0);
+    update(app, |b| {
+        *b = DominoStatus {
+            logged_in: false,
+            connecting: false,
+            syncing: false,
+            login_required: true,
+            last_error: Some(reason.to_owned()),
+            pending,
+            ..DominoStatus::default()
+        };
+    });
+    let _ = app.emit("domino-disabled", reason.to_owned());
 }
 
 /// 지금 확인(모든 메일함).
@@ -540,15 +575,17 @@ async fn run(
         match r {
             Ok(()) if full => last_full = Some(Instant::now()),
             Ok(()) => {}
-            Err(eo_owa::Error::LoginRequired) => {
+            Err(
+                eo_owa::Error::LoginRequired
+                | eo_owa::Error::SessionExpired
+                | eo_owa::Error::BadCredentials { .. },
+            ) => {
                 if !*stop.borrow() {
-                    applog::warn("HCL Domino 재로그인 거부: 다시 로그인 필요");
-                    update(&app, |b| {
-                        b.logged_in = false;
-                        b.syncing = false;
-                        b.login_required = true;
-                    });
-                    let _ = app.emit("domino-login-required", ());
+                    applog::warn("HCL Domino 인증 실패/만료: 재시도하지 않고 연동 비활성화");
+                    disable_on_auth_failure(
+                        &app,
+                        "HCL Domino 인증 실패/만료: 계정 잠금 방지를 위해 연동이 비활성화되었습니다",
+                    );
                 }
                 break;
             }
@@ -582,6 +619,19 @@ async fn run(
                 // 앱에서 바꿨다: 확인 주기를 기다리지 않고 보내기만.
                 () = kick.notified() => {
                     if let Err(e) = push(&app).await {
+                        if matches!(
+                            e,
+                            eo_owa::Error::LoginRequired
+                                | eo_owa::Error::SessionExpired
+                                | eo_owa::Error::BadCredentials { .. }
+                        ) {
+                            applog::warn("HCL Domino 작업 보내기 인증 실패: 연동 비활성화");
+                            disable_on_auth_failure(
+                                &app,
+                                "HCL Domino 인증 실패/만료: 계정 잠금 방지를 위해 연동이 비활성화되었습니다",
+                            );
+                            break 'outer;
+                        }
                         applog::warn(format!("HCL Domino 작업 보내기 실패: {e}"));
                     }
                 }

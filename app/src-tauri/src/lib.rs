@@ -16,6 +16,7 @@ mod cleanup;
 mod commands;
 mod compat;
 mod compose;
+mod crypto;
 mod domino;
 mod dupes;
 mod files;
@@ -297,6 +298,7 @@ pub fn run() {
             folders::folder_delete,
             folders::folder_move,
             folders::folder_empty,
+            folders::folder_empty_all,
             folders::folder_favorite,
             activity::activity_view,
             dupes::duplicates_find,

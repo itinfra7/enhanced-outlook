@@ -205,6 +205,40 @@ pub async fn folder_empty(app: AppHandle, folder_id: i64) -> CmdResult<()> {
     Ok(())
 }
 
+/// 폴더 비우기(로컬 포함): 서버 폴더면 서버에서도 완전 삭제(HardDelete)하고, 로컬 DB·EML·검색 색인에서도
+/// 해당 폴더의 메일을 모두 완전 삭제한다.
+#[tauri::command]
+pub async fn folder_empty_all(app: AppHandle, folder_id: i64) -> CmdResult<()> {
+    let st = app.state::<AppState>();
+    let f = folder(&st, folder_id)?;
+    let has_server = f.server_id.is_some();
+    if has_server {
+        let id = server_folder(&st, &f)?;
+        st.client()
+            .empty_folder(&id, DeleteType::HardDelete)
+            .await
+            .map_err(err)?;
+    }
+    let handle = app.clone();
+    let touched = tauri::async_runtime::spawn_blocking(move || {
+        let st = handle.state::<AppState>();
+        let ids = st.store.list_ids(Some(folder_id)).map_err(err)?;
+        if ids.is_empty() {
+            return Ok(eo_store::Touched::default());
+        }
+        st.store
+            .purge_messages(&ids, crate::commands::now_ms(), None)
+            .map_err(err)
+    })
+    .await
+    .map_err(err)??;
+    crate::actions::after_local(&app, &touched);
+    if has_server {
+        resync(&app).await;
+    }
+    Ok(())
+}
+
 /// 즐겨찾기에 추가·제거(폴더 목록 맨 위에도 보인다, 다음 실행에도).
 #[tauri::command]
 pub async fn folder_favorite(app: AppHandle, folder_id: i64, on: bool) -> CmdResult<()> {

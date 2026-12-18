@@ -40,12 +40,6 @@
     oncontext,
   }: Props = $props();
   let favorites = $derived(folders.filter((f) => f.favorite));
-  let lastDominoIdx = $derived.by(() => {
-    for (let i = folders.length - 1; i >= 0; i--) {
-      if (folders[i].domino) return i;
-    }
-    return -1;
-  });
 
   function context(e: MouseEvent, f: FolderView) {
     if (!oncontext || f.wellKnown === 'group') return;
@@ -85,7 +79,7 @@
     {/each}
     <div class="sep"></div>
   {/if}
-  {#each folders as f, idx (f.id)}
+  {#each folders as f (f.id)}
     {#if f.wellKnown === 'group'}
       <!-- 'Outlook 메일' 묶음 제목(통합 편지함을 켰을 때): 고를 수 없다 -->
       <div class="group" style:padding-left="{10 + f.depth * 14}px">{f.name}</div>
@@ -108,34 +102,9 @@
       {#if f.unread > 0}<span class="unread">{f.unread}</span>{/if}
     </button>
     {/if}
-    {#if dominoEnabled && onmeal && idx === lastDominoIdx}
-      <button
-        class="item"
-        class:sel={mealView}
-        style:padding-left="{10 + Math.min(f.depth, 1) * 14}px"
-        title="동작 식단표"
-        onclick={onmeal}
-      >
-        <span class="icon" aria-hidden="true">🍽</span>
-        <span class="name">식단</span>
-      </button>
-    {/if}
   {:else}
     <p class="empty">폴더 없음</p>
   {/each}
-  {#if dominoEnabled && onmeal && lastDominoIdx === -1}
-    <div class="sep"></div>
-    <button
-      class="item"
-      class:sel={mealView}
-      style:padding-left="10px"
-      title="동작 식단표"
-      onclick={onmeal}
-    >
-      <span class="icon" aria-hidden="true">🍽</span>
-      <span class="name">식단</span>
-    </button>
-  {/if}
   {#if folders.length > 0}
     <div class="sep"></div>
     <button
@@ -171,6 +140,18 @@
       >
         <span class="icon" aria-hidden="true">📦</span>
         <span class="name">임시 파일함</span>
+      </button>
+    {/if}
+    {#if dominoEnabled && onmeal}
+      <button
+        class="item"
+        class:sel={mealView}
+        style:padding-left="10px"
+        title="동작·남산 식단표"
+        onclick={onmeal}
+      >
+        <span class="icon" aria-hidden="true">🍽</span>
+        <span class="name">식단</span>
       </button>
     {/if}
   {/if}
